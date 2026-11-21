@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 pytest.importorskip("temporalio")
 from temporalio import activity  # noqa: E402
 from temporalio.exceptions import ApplicationError  # noqa: E402
+from temporalio.service import RPCError, RPCStatusCode  # noqa: E402
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment  # noqa: E402
 from temporalio.worker import Worker  # noqa: E402
 
@@ -110,8 +111,19 @@ class Harness:
         await self.control.__aexit__(*exc)
         acts.CLIENT = None
 
+    async def query(self, name):
+        """A router query. The test server skips time while a test awaits a result, so the Router's
+        24-hour timer can fire and continue it as new; a query landing in that handover can go
+        unanswered. Ask again (the real Router never jumps a day mid-test)."""
+        for attempt in range(3):
+            try:
+                return await self.router.query(name, rpc_timeout=timedelta(seconds=10))
+            except RPCError as exc:
+                if exc.status != RPCStatusCode.DEADLINE_EXCEEDED or attempt == 2:
+                    raise
+
     async def revision(self, route):
-        return (await self.router.query("route_state"))["controls"].get(route, {}).get("revision", 0)
+        return (await self.query("route_state"))["controls"].get(route, {}).get("revision", 0)
 
     async def set(self, route, mode, cid, **kw):
         return await self.router.execute_update(
@@ -136,7 +148,7 @@ def test_an_attempt_with_a_candidate_snapshot_skips_a_route_paused_after_it_star
         await h.set(ARGON, "paused", "cmd-pause-0001")
         result = await (await h.start([ARGON, CLAUDE])).result()    # the snapshot lists ARGON first
         assert result.status == "ok" and result.route == CLAUDE and launches == [CLAUDE]
-        return await h.router.query("health")
+        return await h.query("health")
     health = run(body)
     assert ARGON not in health      # a paused route was neither tried nor reported as failing
 
@@ -147,7 +159,7 @@ def test_a_pause_is_not_a_provider_failure_and_resume_reopens_the_route(server_a
         assert (await (await h.start([CLAUDE, CODEX], "a1")).result()).route == CODEX
         await h.set(CLAUDE, "available", "cmd-resume-001")
         assert (await (await h.start([CLAUDE, CODEX], "a2")).result()).route == CLAUDE
-        return await h.router.query("health")
+        return await h.query("health")
     health = run(body)
     assert health[CLAUDE]["failures"] == 0 and health[CLAUDE]["last_status"] == "ok"
 
@@ -163,7 +175,7 @@ def test_a_route_not_admitted_at_launch_moves_on_without_a_provider_failure(serv
         result = await (await h.start([ARGON, CLAUDE])).result()
         assert result.status == "ok" and result.route == CLAUDE and launches == [CLAUDE]
         assert ARGON not in result.cooled
-        return await h.router.query("health")
+        return await h.query("health")
     health = run(body, behaviours={ARGON: denied})
     assert ARGON not in health
 
