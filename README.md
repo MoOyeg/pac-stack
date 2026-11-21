@@ -6,6 +6,8 @@ in a fresh checkout. A second agent on another account reviews the work against 
 exit criteria. PAC then opens a pull request in Gitea and waits for CI. It reports back on
 the item, with the evidence when CI fails. Merging stays yours.
 
+![One work item's path through PAC: you tick it in OpenProject, PAC claims and prepares it, agents implement and review it, PAC opens a pull request in Gitea, Tekton tests it, and PAC reports back; you merge](docs/diagrams/flow.png)
+
 This repository holds PAC and a deployer that stands the whole stack up on one host with
 Podman:
 
@@ -21,6 +23,12 @@ Podman:
 Everything runs as Podman containers under systemd (Quadlet) and listens on the network.
 The deployer is Ansible in a container, so the machine you deploy from needs only Podman
 (or Docker) and SSH access to the target.
+
+![What runs where: the deployer on your workstation, and on the target host OpenProject, Gitea, Tekton in k3s, PAC's control worker, agent workers, mirror sync and control API, Temporal, OpenBao and the maintenance timers](docs/diagrams/stack.png)
+
+The diagrams' `.drawio` sources are in [docs/diagrams](docs/diagrams): edit them in
+diagrams.net, or regenerate them with `gen_*.py` (needs the `rhdrawio` drawing library; set
+`RHDRAWIO` to its folder).
 
 ## Quick start
 
