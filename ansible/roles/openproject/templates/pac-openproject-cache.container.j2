@@ -1,0 +1,15 @@
+# Managed by pac-stack.
+[Unit]
+Description=memcached for OpenProject
+
+[Container]
+ContainerName=pac-openproject-cache
+Image={{ images.memcached }}
+Network=pac-stack.network
+Exec=memcached -m 128
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

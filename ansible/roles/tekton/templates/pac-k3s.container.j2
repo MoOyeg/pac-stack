@@ -1,0 +1,32 @@
+# Managed by pac-stack.
+[Unit]
+Description=k3s: single-node Kubernetes for the CI (Tekton)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=pac-k3s
+HostName=pac-ci
+Image={{ images.k3s }}
+Network=pac-stack.network
+# k3s runs containers itself: it needs a privileged container (as k3d and kind do).
+PodmanArgs=--privileged
+Tmpfs=/run
+Tmpfs=/var/run
+Volume={{ stack_root }}/k3s/data:/var/lib/rancher/k3s:Z
+Volume={{ stack_root }}/k3s/etc:/etc/rancher/k3s:Z
+Volume={{ stack_root }}/k3s/manifests:/pac-manifests:ro,Z
+Volume=/lib/modules:/lib/modules:ro
+PublishPort=127.0.0.1:{{ k3s_api_port }}:6443
+PublishPort={{ bind.tekton_dashboard }}:{{ ports.tekton_dashboard }}:30097
+Exec=server --node-name pac-ci --disable traefik --disable servicelb --disable metrics-server --write-kubeconfig-mode 0600 --tls-san 127.0.0.1
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=300
+# k3s's containers live in this unit's cgroup; stop them with it.
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

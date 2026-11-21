@@ -1,0 +1,20 @@
+# Managed by pac-stack.
+[Unit]
+Description=PostgreSQL for Temporal
+
+[Container]
+ContainerName=pac-temporal-db
+Image={{ images.postgres }}
+Network=pac-stack.network
+Volume={{ stack_root }}/temporal-db:/var/lib/postgresql/data:Z
+Volume={{ stack_root }}/temporal-config/temporal-db.sql:/docker-entrypoint-initdb.d/visibility.sql:ro,z
+Secret=pac-temporal_db_password,type=mount,target=temporal_password,mode=0444
+Environment=POSTGRES_USER=temporal POSTGRES_DB=temporal POSTGRES_PASSWORD_FILE=/run/secrets/temporal_password
+HealthCmd=pg_isready -U temporal -d temporal
+HealthInterval=5s
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

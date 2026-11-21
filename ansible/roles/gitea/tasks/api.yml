@@ -1,0 +1,30 @@
+---
+# Everything here goes through Gitea's API as the administrator.
+- name: Organization {{ gitea_org }}
+  ansible.builtin.uri:
+    url: "{{ api }}/orgs"
+    method: POST
+    body_format: json
+    body: {username: "{{ gitea_org }}", visibility: private}
+    status_code: [201, 409, 422]
+    force_basic_auth: true
+    url_username: "{{ stack_admin_user }}"
+    url_password: "{{ gitea_admin_pw.stdout }}"
+  register: gitea_orgs
+  changed_when: gitea_orgs.status == 201
+  no_log: true
+
+- name: Bot accounts
+  ansible.builtin.include_tasks: bot.yml
+  loop:
+    - {role: reader, user: "{{ gitea_reader_user }}", scopes: [read:repository, read:user]}
+    - {role: publisher, user: "{{ gitea_publisher_user }}", scopes: [write:repository, write:issue, read:user]}
+    - {role: ci, user: "{{ gitea_ci_user }}", scopes: [write:repository, write:issue, read:user]}
+  loop_control:
+    loop_var: bot
+
+- name: Repositories
+  ansible.builtin.include_tasks: repo.yml
+  loop: "{{ pac_apps }}"
+  loop_control:
+    loop_var: app

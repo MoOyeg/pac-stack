@@ -1,0 +1,20 @@
+# Managed by pac-stack.
+[Unit]
+Description=OpenProject cron
+After=pac-openproject-db.service pac-openproject-cache.service
+Requires=pac-openproject-db.service
+
+[Container]
+ContainerName=pac-openproject-cron
+{% include '_app.j2' %}
+
+Exec=./docker/prod/cron
+PodmanArgs=--memory=512m
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,84 @@
+---
+- name: "{{ app.name }}: repository"
+  vars:
+    owner: "{{ app.owner | default(gitea_org) }}"
+  block:
+    - name: "{{ app.name }}: exists"
+      ansible.builtin.uri:
+        url: "{{ api }}/repos/{{ owner }}/{{ app.name }}"
+        status_code: [200, 404]
+        force_basic_auth: true
+        url_username: "{{ stack_admin_user }}"
+        url_password: "{{ gitea_admin_pw.stdout }}"
+      register: repo_found
+      no_log: true
+
+    - name: "{{ app.name }}: create"
+      ansible.builtin.uri:
+        url: "{{ api }}/{{ 'orgs/' ~ owner if owner != stack_admin_user else 'user' }}/repos"
+        method: POST
+        body_format: json
+        body: {name: "{{ app.name }}", private: true, auto_init: true,
+               default_branch: "{{ app.base_branch | default('main') }}"}
+        status_code: [201]
+        force_basic_auth: true
+        url_username: "{{ stack_admin_user }}"
+        url_password: "{{ gitea_admin_pw.stdout }}"
+      when: repo_found.status == 404 and app.create | default(false)
+      changed_when: true
+      no_log: true
+
+    - name: "{{ app.name }}: missing"
+      ansible.builtin.fail:
+        msg: "Gitea has no {{ owner }}/{{ app.name }}; create it or set create: true for this app."
+      when: repo_found.status == 404 and not app.create | default(false)
+
+    - name: "{{ app.name }}: bot access"
+      ansible.builtin.uri:
+        url: "{{ api }}/repos/{{ owner }}/{{ app.name }}/collaborators/{{ item.user }}"
+        method: PUT
+        body_format: json
+        body: {permission: "{{ item.permission }}"}
+        status_code: [204]
+        force_basic_auth: true
+        url_username: "{{ stack_admin_user }}"
+        url_password: "{{ gitea_admin_pw.stdout }}"
+      loop:
+        - {user: "{{ gitea_reader_user }}", permission: read}
+        - {user: "{{ gitea_publisher_user }}", permission: write}
+        - {user: "{{ gitea_ci_user }}", permission: write}
+      changed_when: false
+      no_log: true
+
+    - name: "{{ app.name }}: branch protection rules"
+      ansible.builtin.uri:
+        url: "{{ api }}/repos/{{ owner }}/{{ app.name }}/branch_protections"
+        force_basic_auth: true
+        url_username: "{{ stack_admin_user }}"
+        url_password: "{{ gitea_admin_pw.stdout }}"
+      register: repo_protections
+      no_log: true
+
+    # The base branch takes merges only: no direct pushes except the administrator, and
+    # with the CI enabled its status must pass before a merge.
+    - name: "{{ app.name }}: protect {{ app.base_branch | default('main') }}"
+      ansible.builtin.uri:
+        url: "{{ api }}/repos/{{ owner }}/{{ app.name }}/branch_protections"
+        method: POST
+        body_format: json
+        body:
+          rule_name: "{{ app.base_branch | default('main') }}"
+          enable_push: true
+          enable_push_whitelist: true
+          push_whitelist_usernames: ["{{ stack_admin_user }}"]
+          enable_status_check: "{{ enable_tekton }}"
+          status_check_contexts: "{{ [ci_status_prefix ~ '/' ~ app.name] if enable_tekton else [] }}"
+        status_code: [201]
+        force_basic_auth: true
+        url_username: "{{ stack_admin_user }}"
+        url_password: "{{ gitea_admin_pw.stdout }}"
+      when:
+        - app.protect | default(true)
+        - (app.base_branch | default('main')) not in (repo_protections.json | map(attribute='rule_name') | list)
+      changed_when: true
+      no_log: true

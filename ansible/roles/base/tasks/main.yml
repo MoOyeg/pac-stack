@@ -1,0 +1,127 @@
+---
+- name: Check the target can run the stack
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.service_mgr == 'systemd'
+      - ansible_facts.architecture in ['x86_64', 'aarch64']
+    fail_msg: pac-stack needs a systemd host (x86_64 or aarch64).
+
+- name: Install Podman and the tools the deployer uses
+  ansible.builtin.package:
+    name: "{{ ['podman', 'python3', 'curl', 'rsync'] + (['firewalld'] if stack_firewalld and ansible_facts.os_family == 'RedHat' else []) }}"
+    state: present
+
+- name: Read the Podman version
+  ansible.builtin.command: podman version --format '{{ '{{' }}.Server.Version{{ '}}' }}'
+  register: podman_version
+  changed_when: false
+
+- name: Require Podman 4.9 or later (Quadlet, secrets with --showsecret)
+  ansible.builtin.assert:
+    that: podman_version.stdout is version('4.9', '>=')
+    fail_msg: "Podman {{ podman_version.stdout }} is too old; 4.9 or later is needed."
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ stack_root }}", mode: "0755"}
+    - {path: "{{ stack_etc }}", mode: "0750"}
+    - {path: "{{ stack_etc }}/secrets", mode: "0700"}
+    - {path: "{{ stack_etc }}/openbao", mode: "0700"}
+    - {path: /usr/local/libexec/pac-stack, mode: "0755"}
+    - {path: /etc/containers/systemd, mode: "0755"}
+
+- name: Secret store configuration
+  ansible.builtin.copy:
+    dest: "{{ stack_etc }}/secrets.conf"
+    owner: root
+    group: root
+    mode: "0600"
+    content: |
+      # Written by pac-stack. backend=file keeps secrets in {{ stack_etc }}/secrets.
+      backend={{ secret_backend }}
+      addr={{ openbao_addr }}
+      mount=pac-stack
+
+- name: Secret helper
+  ansible.builtin.copy:
+    src: secret.py
+    dest: "{{ secret_cmd }}"
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: The stack's Podman network
+  ansible.builtin.copy:
+    dest: /etc/containers/systemd/pac-stack.network
+    mode: "0644"
+    content: |
+      [Network]
+      NetworkName={{ stack_network }}
+  notify: Reload systemd
+
+- name: Kernel modules and settings k3s needs
+  when: enable_tekton
+  block:
+    - name: Load modules at boot
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/pac-stack.conf
+        mode: "0644"
+        content: |
+          br_netfilter
+          overlay
+    - name: Load modules now
+      ansible.builtin.command: modprobe {{ item }}
+      loop: [br_netfilter, overlay]
+      changed_when: false
+    - name: Sysctls
+      ansible.posix.sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        sysctl_file: /etc/sysctl.d/90-pac-stack.conf
+        reload: true
+      loop: "{{ sysctls | dict2items }}"
+      vars:
+        sysctls:
+          net.ipv4.ip_forward: 1
+          net.bridge.bridge-nf-call-iptables: 1
+          fs.inotify.max_user_instances: 8192
+          fs.inotify.max_user_watches: 524288
+
+- name: Published ports in firewalld
+  when: stack_firewalld
+  block:
+    - name: Is firewalld running
+      ansible.builtin.systemd_service:
+        name: firewalld
+      register: firewalld_unit
+    - name: Open the published ports
+      when: firewalld_unit.status.ActiveState | default('') == 'active'
+      ansible.posix.firewalld:
+        port: "{{ item }}/tcp"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ published | select | list }}"
+      vars:
+        published:
+          - "{{ ports.openbao if enable_openbao and bind.openbao != '127.0.0.1' else '' }}"
+          - "{{ ports.temporal if enable_temporal and bind.temporal != '127.0.0.1' else '' }}"
+          - "{{ ports.temporal_ui if enable_temporal and bind.temporal_ui != '127.0.0.1' else '' }}"
+          - "{{ ports.openproject if enable_openproject and bind.openproject != '127.0.0.1' else '' }}"
+          - "{{ ports.gitea if enable_gitea and bind.gitea != '127.0.0.1' else '' }}"
+          - "{{ ports.tekton_dashboard if enable_tekton and bind.tekton_dashboard != '127.0.0.1' else '' }}"
+          - "{{ ports.pac_control_api if bind.pac_control_api != '127.0.0.1' else '' }}"
+
+- name: Apply pending systemd changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Start the network
+  ansible.builtin.systemd_service:
+    name: pac-stack-network.service
+    state: started

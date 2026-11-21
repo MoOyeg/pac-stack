@@ -1,0 +1,209 @@
+---
+# The image runs OpenBao as uid 100, gid 1000.
+- name: OpenBao directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "100"
+    group: "1000"
+    mode: "0750"
+  loop:
+    - "{{ stack_root }}/openbao"
+    - "{{ stack_root }}/openbao-config"
+
+- name: OpenBao configuration
+  ansible.builtin.template:
+    src: config.hcl.j2
+    dest: "{{ stack_root }}/openbao-config/config.hcl"
+    owner: "100"
+    group: "1000"
+    mode: "0640"
+  register: bao_config
+
+- name: OpenBao container
+  ansible.builtin.template:
+    src: pac-openbao.container.j2
+    dest: /etc/containers/systemd/pac-openbao.container
+    mode: "0644"
+  register: bao_unit
+
+- name: Unseal helper
+  ansible.builtin.copy:
+    src: unseal.py
+    dest: /usr/local/libexec/pac-stack/openbao-unseal
+    mode: "0700"
+
+- name: Unseal at boot
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pac-openbao-unseal.service
+    mode: "0644"
+    content: |
+      # Managed by pac-stack (openbao_auto_unseal).
+      [Unit]
+      Description=Unseal the stack's OpenBao
+      After=pac-openbao.service
+      Requires=pac-openbao.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/libexec/pac-stack/openbao-unseal http://127.0.0.1:{{ ports.openbao }}
+
+      [Install]
+      WantedBy=pac-openbao.service
+  when: openbao_auto_unseal
+
+- name: Load the units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Start OpenBao
+  ansible.builtin.systemd_service:
+    name: pac-openbao.service
+    state: "{{ 'restarted' if (bao_config.changed or bao_unit.changed) else 'started' }}"
+
+- name: Wait for the API
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.openbao }}/v1/sys/health"
+    status_code: [200, 429, 472, 473, 501, 503]
+  register: bao_health
+  until: bao_health.status in [200, 429, 472, 473, 501, 503]
+  retries: 30
+  delay: 2
+
+- name: Initialize (one key share; the result stays on this host, root only)
+  when: bao_health.status == 501
+  block:
+    - name: Initialize
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.openbao }}/v1/sys/init"
+        method: PUT
+        body_format: json
+        body: {secret_shares: 1, secret_threshold: 1}
+      register: bao_init
+      no_log: true
+    - name: Keep the unseal key and root token
+      ansible.builtin.copy:
+        dest: "{{ stack_etc }}/openbao/init.json"
+        content: "{{ bao_init.json | to_nice_json }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+- name: Read the init file
+  ansible.builtin.slurp:
+    src: "{{ stack_etc }}/openbao/init.json"
+  register: bao_init_file
+  no_log: true
+
+- name: Unseal
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.openbao }}/v1/sys/unseal"
+    method: PUT
+    body_format: json
+    body: {key: "{{ (bao_init_file.content | b64decode | from_json)['keys'][0] }}"}
+  no_log: true
+  changed_when: true
+  when: bao_health.status in [501, 503]
+
+- name: Enable the unseal unit
+  ansible.builtin.systemd_service:
+    name: pac-openbao-unseal.service
+    enabled: true
+  when: openbao_auto_unseal
+
+- name: Configure the kv mount, policy and deployer token
+  vars:
+    root_token: "{{ (bao_init_file.content | b64decode | from_json).root_token }}"
+    bao: "http://127.0.0.1:{{ ports.openbao }}/v1"
+  block:
+    - name: Mounts
+      ansible.builtin.uri:
+        url: "{{ bao }}/sys/mounts"
+        headers: {X-Vault-Token: "{{ root_token }}"}
+      register: bao_mounts
+      no_log: true
+    - name: kv v2 at pac-stack/
+      ansible.builtin.uri:
+        url: "{{ bao }}/sys/mounts/pac-stack"
+        method: POST
+        headers: {X-Vault-Token: "{{ root_token }}"}
+        body_format: json
+        body: {type: kv, options: {version: "2"}, description: "pac-stack secrets"}
+        status_code: [200, 204]
+      when: "'pac-stack/' not in bao_mounts.json.data"
+      no_log: true
+      changed_when: true
+    - name: Deployer policy
+      ansible.builtin.uri:
+        url: "{{ bao }}/sys/policies/acl/pac-stack-deployer"
+        method: PUT
+        headers: {X-Vault-Token: "{{ root_token }}"}
+        body_format: json
+        body:
+          policy: |
+            path "pac-stack/data/*" { capabilities = ["create", "read", "update", "delete"] }
+            path "pac-stack/metadata/*" { capabilities = ["read", "list", "delete"] }
+            path "auth/token/renew-self" { capabilities = ["update"] }
+            path "auth/token/lookup-self" { capabilities = ["read"] }
+        status_code: [200, 204]
+      no_log: true
+      changed_when: false
+    - name: Is there a working deployer token
+      ansible.builtin.command: "{{ secret_cmd }} renew"
+      register: bao_renew
+      failed_when: false
+      changed_when: false
+    - name: Create the deployer token
+      when: bao_renew.rc != 0
+      block:
+        - name: Token
+          ansible.builtin.uri:
+            url: "{{ bao }}/auth/token/create"
+            method: POST
+            headers: {X-Vault-Token: "{{ root_token }}"}
+            body_format: json
+            body: {policies: [pac-stack-deployer], no_default_policy: true, period: 768h,
+                   display_name: pac-stack-deployer, no_parent: true}
+          register: bao_token
+          no_log: true
+        - name: Keep it
+          ansible.builtin.copy:
+            dest: "{{ stack_etc }}/openbao/deployer-token"
+            content: "{{ bao_token.json.auth.client_token }}"
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+
+- name: Renew the deployer token daily
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    mode: "0644"
+    content: "{{ item.content }}"
+  loop:
+    - name: pac-openbao-renew.service
+      content: |
+        [Unit]
+        Description=Renew pac-stack's OpenBao deployer token
+        After=pac-openbao-unseal.service
+        [Service]
+        Type=oneshot
+        ExecStart={{ secret_cmd }} renew
+    - name: pac-openbao-renew.timer
+      content: |
+        [Unit]
+        Description=Renew pac-stack's OpenBao deployer token daily
+        [Timer]
+        OnCalendar=daily
+        RandomizedDelaySec=1h
+        Persistent=true
+        [Install]
+        WantedBy=timers.target
+
+- name: Enable the renewal timer
+  ansible.builtin.systemd_service:
+    name: pac-openbao-renew.timer
+    enabled: true
+    state: started
+    daemon_reload: true

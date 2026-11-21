@@ -1,0 +1,19 @@
+# Managed by pac-stack.
+# Integrated storage (Raft), one node.
+storage "raft" {
+  path    = "/openbao/file"
+  node_id = "pac-openbao"
+}
+cluster_addr  = "http://127.0.0.1:8201"
+listener "tcp" {
+  address = "0.0.0.0:8200"
+{% if openbao_tls_cert %}
+  tls_cert_file = "/openbao/tls/cert.pem"
+  tls_key_file  = "/openbao/tls/key.pem"
+{% else %}
+  tls_disable = true
+{% endif %}
+}
+api_addr      = "http{{ 's' if openbao_tls_cert else '' }}://{{ stack_host }}:{{ ports.openbao }}"
+disable_mlock = true
+ui            = false

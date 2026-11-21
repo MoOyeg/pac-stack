@@ -1,0 +1,55 @@
+# The pull-request poller (ci/scripts/poller.py). Settings come from the
+# pac-ci-config ConfigMap; the Gitea token is read from the pac-ci-gitea Secret
+# mounted as a file on every poll, so a rotated token is picked up without a restart.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pac-ci-poller
+  namespace: pac-ci
+  labels: {app.kubernetes.io/name: pac-ci-poller, app.kubernetes.io/part-of: pac-ci}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: pac-ci-poller}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: pac-ci-poller, app.kubernetes.io/part-of: pac-ci}
+    spec:
+      serviceAccountName: pac-ci-poller
+      priorityClassName: pac-ci-control
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      tolerations:
+        - {key: node.kubernetes.io/disk-pressure, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: poller
+          image: docker.io/library/python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+          command: ["python3", "-u", "/opt/pac-ci/poller.py"]
+          envFrom:
+            - configMapRef: {name: pac-ci-config}
+          env:
+            - name: NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: scripts, mountPath: /opt/pac-ci, readOnly: true}
+            - {name: gitea, mountPath: /var/run/pac-ci-gitea, readOnly: true}
+      volumes:
+        - name: scripts
+          configMap: {name: pac-ci-scripts}
+        - name: gitea
+          secret:
+            secretName: pac-ci-gitea
+            optional: true
+            items: [{key: token, path: token}]

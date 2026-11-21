@@ -1,0 +1,266 @@
+---
+- name: Credentials PAC needs
+  block:
+    - name: The tracker API key and the forge tokens are stored
+      ansible.builtin.command: "{{ secret_cmd }} has {{ item }}"
+      loop: [openproject_api_key, gitea_publisher_token, gitea_reader_token]
+      register: pac_has
+      changed_when: false
+      failed_when: false
+    - name: Report missing credentials
+      ansible.builtin.fail:
+        msg: >-
+          Missing secrets {{ pac_has.results | rejectattr('rc', 'eq', 0) | map(attribute='item') | list }}.
+          With an existing OpenProject or Gitea, store them first:
+          sudo {{ secret_cmd }} put NAME   (value on stdin); docs/configuration.md.
+      when: pac_has.results | rejectattr('rc', 'eq', 0) | list | length > 0
+    - name: Git credentials for the internal Gitea URL
+      ansible.builtin.command: >-
+        {{ secret_cmd }} compose gitea_{{ item.role }}_credentials
+        '{{ gitea_url_internal | regex_replace('^(https?://)', '\1' ~ item.user ~ ':{gitea_' ~ item.role ~ '_token}@') }}'
+      loop:
+        - {role: reader, user: "{{ gitea_reader_user }}"}
+        - {role: publisher, user: "{{ gitea_publisher_user }}"}
+      register: pac_creds
+      changed_when: pac_creds.stdout == 'changed'
+
+- name: The PAC owner (the OpenProject user PAC mentions)
+  ansible.builtin.slurp:
+    src: "{{ stack_etc }}/openproject-owner-id"
+  register: pac_owner_file
+  when: enable_openproject
+
+- name: Owner id
+  ansible.builtin.set_fact:
+    pac_owner_id: "{{ (pac_owner_file.content | b64decode | trim) if enable_openproject else external.openproject_owner_id }}"
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ stack_root }}/pac", owner: root, group: root, mode: "0755"}
+    - {path: "{{ stack_root }}/pac/runs", owner: "2000", group: "2000", mode: "2775"}
+    - {path: "{{ stack_root }}/pac/tmp", owner: "2000", group: "2000", mode: "2775"}
+    - {path: "{{ stack_root }}/pac/state", owner: "2000", group: "2000", mode: "2750"}
+    - {path: "{{ stack_root }}/pac/mirrors", owner: "2000", group: "2000", mode: "0750"}
+    - {path: "{{ stack_root }}/pac/agent-home", owner: "2001", group: "2000", mode: "0700"}
+    - {path: "{{ stack_root }}/build", owner: root, group: root, mode: "0755"}
+    - {path: "{{ stack_etc }}/pac", owner: root, group: root, mode: "0755"}
+    - {path: "{{ stack_etc }}/pac/apps", owner: root, group: root, mode: "0755"}
+
+# ---- Images, built on the target from this checkout --------------------------------------
+- name: Copy the sources
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../{{ item }}"
+    dest: "{{ stack_root }}/build/"
+    mode: preserve
+  loop: [src, images, requirements.txt]
+  register: pac_sources
+
+- name: Do the images exist
+  ansible.builtin.command: podman image exists {{ item }}
+  loop: ["{{ images.pac }}", "{{ images.pac_agent }}"]
+  register: pac_images
+  changed_when: false
+  failed_when: false
+
+- name: Build the pac image
+  ansible.builtin.command: >-
+    podman build --pull=newer -f images/pac/Containerfile -t {{ images.pac }} .
+  args:
+    chdir: "{{ stack_root }}/build"
+  when: pac_sources.changed or pac_images.results[0].rc != 0
+  register: pac_built
+
+- name: Build the pac-agent image (agent CLIs {{ pac_clis | join(', ') }})
+  ansible.builtin.command: >-
+    podman build {{ '--no-cache' if pac_cli_refresh else '' }} -f images/pac-agent/Containerfile
+    --build-arg PAC_IMAGE={{ images.pac }} --build-arg "PAC_CLIS={{ pac_clis | join(' ') }}"
+    -t {{ images.pac_agent }} .
+  args:
+    chdir: "{{ stack_root }}/build"
+  when: pac_built.changed or pac_cli_refresh or pac_images.results[1].rc != 0
+  register: pac_agent_built
+
+- name: The pac-stack command on the host
+  ansible.builtin.template:
+    src: pac-stack.sh.j2
+    dest: /usr/local/bin/pac-stack
+    mode: "0755"
+
+# ---- Configuration -----------------------------------------------------------------------
+- name: Routes
+  ansible.builtin.template:
+    src: routes.yaml.j2
+    dest: "{{ stack_etc }}/pac/routes.yaml"
+    mode: "0644"
+  register: pac_routes_file
+
+- name: App contracts
+  ansible.builtin.template:
+    src: app.yaml.j2
+    dest: "{{ stack_etc }}/pac/apps/{{ app.name }}.yaml"
+    mode: "0644"
+  loop: "{{ pac_apps }}"
+  loop_control:
+    loop_var: app
+  register: pac_app_files
+
+- name: App contracts no longer configured
+  ansible.builtin.find:
+    paths: "{{ stack_etc }}/pac/apps"
+    patterns: "*.yaml"
+  register: pac_app_present
+
+- name: Remove them
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ pac_app_present.files }}"
+  when: (item.path | basename | splitext | first) not in (pac_apps | map(attribute='name') | list)
+
+- name: Validate the configuration with PAC itself
+  ansible.builtin.command: >-
+    podman run --rm -v {{ stack_etc }}/pac:/etc/pac:ro,z {{ images.pac }}
+    python -c "from pac.config import load_routes, load_apps; r = load_routes('/etc/pac/routes.yaml');
+    a = load_apps('/etc/pac/apps'); print(len(r.pools), 'pools,', len(a), 'apps')"
+  changed_when: false
+
+# ---- Control API users -------------------------------------------------------------------
+- name: Control API session key and user tokens
+  ansible.builtin.command: "{{ secret_cmd }} ensure {{ item }}"
+  loop: "{{ ['pac_control_session'] + (pac_control_users | map(attribute='actor') | map('regex_replace', '^', 'pac_control_token_') | list) }}"
+  register: pac_control_secrets
+  changed_when: pac_control_secrets.stdout == 'changed'
+
+- name: Read them
+  ansible.builtin.command: "{{ secret_cmd }} get {{ item }}"
+  loop: "{{ ['pac_control_session'] + (pac_control_users | map(attribute='actor') | map('regex_replace', '^', 'pac_control_token_') | list) }}"
+  register: pac_control_values
+  changed_when: false
+  no_log: true
+
+- name: Control API auth file (token hashes only)
+  ansible.builtin.copy:
+    dest: "{{ stack_etc }}/pac-control-auth.json"
+    owner: root
+    group: "2002"
+    mode: "0640"
+    content: "{{ auth | to_nice_json }}\n"
+  vars:
+    auth:
+      session_secret: "{{ pac_control_values.results[0].stdout | hash('sha256') }}"
+      session_hours: 12
+      secure_cookies: "{{ pac_control_tls }}"
+      allowed_origins: ["{{ pac_control_origin }}"]
+      users: "{{ pac_control_users | pac_control_users(pac_control_values.results[1:] | map(attribute='stdout') | list) }}"
+  no_log: true
+  register: pac_auth_file
+
+# ---- Containers --------------------------------------------------------------------------
+- name: Agents' shared limits
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pac-agents.slice
+    mode: "0644"
+    content: |
+      # Managed by pac-stack. Every agent container and whatever its attempts start.
+      [Unit]
+      Description=PAC agent workers and every process their attempts start
+      Before=slices.target
+
+      [Slice]
+      MemoryHigh={{ pac_agents_memory_high }}
+      MemoryMax={{ pac_agents_memory_max }}
+      TasksMax={{ pac_agents_tasks_max }}
+
+- name: Control worker, control API and mirror sync
+  ansible.builtin.template:
+    src: "{{ item }}.container.j2"
+    dest: "/etc/containers/systemd/{{ item }}.container"
+    mode: "0644"
+  loop: [pac-control-worker, pac-control-api, pac-repo-sync]
+  register: pac_units
+
+- name: Agent workers, one per pool
+  ansible.builtin.template:
+    src: pac-agent.container.j2
+    dest: "/etc/containers/systemd/pac-agent-{{ route | replace('/', '-') }}.container"
+    mode: "0644"
+  loop: "{{ pac_pools }}"
+  loop_control:
+    loop_var: route
+  vars:
+    pac_pools: "{{ pac_routes | pac_pools }}"
+  register: pac_agent_units
+
+- name: Agent workers no longer configured
+  ansible.builtin.find:
+    paths: /etc/containers/systemd
+    patterns: "pac-agent-*.container"
+  register: pac_agent_present
+
+- name: Stop and remove them
+  ansible.builtin.include_tasks: remove_unit.yml
+  loop: "{{ pac_agent_present.files | map(attribute='path') | reject('in', pac_agent_units.results | map(attribute='dest') | list) | list }}"
+  loop_control:
+    loop_var: unit_path
+
+- name: Mirror sync timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pac-repo-sync.timer
+    mode: "0644"
+    content: |
+      # Managed by pac-stack.
+      [Unit]
+      Description=Update PAC's repository mirrors every {{ pac_mirror_sync_minutes }} minutes
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec={{ pac_mirror_sync_minutes }}min
+      [Install]
+      WantedBy=timers.target
+
+- name: Load the units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Mirror the repositories now
+  ansible.builtin.systemd_service:
+    name: pac-repo-sync.service
+    state: started
+  when: pac_apps | length > 0
+  changed_when: false
+
+- name: Mirror sync timer on
+  ansible.builtin.systemd_service:
+    name: pac-repo-sync.timer
+    enabled: true
+    state: started
+
+- name: Start the control worker and the control API
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.service"
+    state: "{{ 'restarted' if (pac_units.changed or pac_built.changed or pac_routes_file.changed or pac_app_files.changed or pac_creds.changed or pac_auth_file.changed) else 'started' }}"
+  loop: [pac-control-worker, pac-control-api]
+
+- name: Start the agent workers
+  ansible.builtin.systemd_service:
+    name: "{{ item.dest | basename | splitext | first }}.service"
+    state: "{{ 'restarted' if (item.changed or pac_agent_built.changed or pac_routes_file.changed) else 'started' }}"
+  loop: "{{ pac_agent_units.results }}"
+  loop_control:
+    label: "{{ item.dest | basename }}"
+
+- name: Intake schedule
+  ansible.builtin.command: >-
+    podman exec pac-control-worker python -m pac.cli
+    schedule {{ ('install --every ' ~ pac_intake_minutes) if pac_intake_minutes | int > 0 else 'remove' }}
+  register: pac_schedule
+  retries: 10
+  delay: 6
+  until: pac_schedule.rc == 0 or 'already' in (pac_schedule.stderr | lower) or 'not found' in (pac_schedule.stderr | lower)
+  failed_when: pac_schedule.rc != 0 and 'already' not in (pac_schedule.stderr | lower) and 'not found' not in (pac_schedule.stderr | lower)
+  changed_when: pac_schedule.rc == 0

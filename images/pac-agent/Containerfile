@@ -1,0 +1,19 @@
+# The pac-agent image: an agent worker with the agent CLIs and a general build toolchain
+# for the checks agents run. Build after images/pac (it starts from that image).
+ARG PAC_IMAGE=localhost/pac-stack/pac:latest
+FROM ${PAC_IMAGE}
+USER root
+RUN dnf -y install --setopt=install_weak_deps=False \
+        bash coreutils diffutils file gcc gcc-c++ gzip jq make nodejs npm patch python3-devel python3-pip \
+        ripgrep sed tar unzip which xz curl-minimal \
+    && dnf clean all && rm -rf /var/cache/dnf
+# The CLIs are installed root-owned in /opt/pac-cli/bin: the agent can run them but not
+# change them. They don't update themselves (DISABLE_AUTOUPDATER); rebuild the image to
+# update (the deployer does when pac_cli_refresh is set). Logins live in the agent's home
+# volume, not in the image.
+ARG PAC_CLIS="claude codex agy"
+COPY images/pac-agent/install-clis.sh /usr/local/libexec/install-clis.sh
+RUN bash /usr/local/libexec/install-clis.sh /opt/pac-cli/bin ${PAC_CLIS}
+ENV PATH=/opt/pac-cli/bin:/opt/pac/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=/home/agent DISABLE_AUTOUPDATER=1
+WORKDIR /home/agent
+USER agent

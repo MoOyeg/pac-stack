@@ -1,0 +1,26 @@
+# Managed by pac-stack.
+[Unit]
+Description=Temporal server
+After=pac-temporal-db.service
+Requires=pac-temporal-db.service
+
+[Container]
+ContainerName=pac-temporal
+Image={{ images.temporal_server }}
+Network=pac-stack.network
+PublishPort={{ bind.temporal }}:{{ ports.temporal }}:7233
+Entrypoint=sh
+Exec=/scripts/entrypoint.sh
+Volume={{ stack_root }}/temporal-config/entrypoint.sh:/scripts/entrypoint.sh:ro,z
+Volume={{ stack_root }}/temporal-config/dynamic.yaml:/etc/temporal/config/dynamicconfig/docker.yaml:ro,z
+Secret=pac-temporal_db_password,type=mount,target=temporal_password,mode=0444
+Environment=DB=postgres12 DB_PORT=5432 POSTGRES_USER=temporal POSTGRES_SEEDS=pac-temporal-db BIND_ON_IP=0.0.0.0
+Environment=DYNAMIC_CONFIG_FILE_PATH=/etc/temporal/config/dynamicconfig/docker.yaml
+
+[Service]
+# Temporal exits while its database is still starting; systemd starts it again.
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

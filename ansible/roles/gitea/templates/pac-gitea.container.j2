@@ -1,0 +1,32 @@
+# Managed by pac-stack.
+[Unit]
+Description=Gitea: git hosting for the repositories PAC works on
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=pac-gitea
+# Pinned: a new Gitea migrates its database; upgrade on purpose, with a backup.
+Image={{ images.gitea }}
+Network=pac-stack.network
+PublishPort={{ bind.gitea }}:{{ ports.gitea }}:3000
+Volume={{ stack_root }}/gitea/data:/var/lib/gitea:Z
+Volume={{ stack_root }}/gitea/config:/etc/gitea:Z
+Environment=GITEA__security__INSTALL_LOCK=true
+Environment=GITEA__database__DB_TYPE=sqlite3
+Environment=GITEA__server__HTTP_PORT=3000
+Environment=GITEA__server__ROOT_URL={{ gitea_url_public }}/
+Environment=GITEA__server__DISABLE_SSH=true GITEA__server__START_SSH_SERVER=false
+Environment=GITEA__service__DISABLE_REGISTRATION=true
+Environment=GITEA__service__REQUIRE_SIGNIN_VIEW={{ gitea_require_signin | lower }}
+Environment=GITEA__repository__FORCE_PRIVATE={{ gitea_force_private | lower }}
+Environment=GITEA__repository__DEFAULT_BRANCH=main
+HealthCmd=curl -fsS http://localhost:3000/api/healthz
+HealthInterval=30s
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

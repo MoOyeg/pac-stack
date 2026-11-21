@@ -1,0 +1,10 @@
+pac-stack on {{ inventory_hostname }} ({{ stack_host }})
+{% if enable_openproject %}OpenProject      {{ openproject_url_public }}   user {{ stack_admin_user }}
+{% endif %}{% if enable_gitea %}Gitea            {{ gitea_url_public }}   user {{ stack_admin_user }}
+{% endif %}{% if enable_temporal %}Temporal UI      {{ temporal_ui_url }}   (read-only: {{ not temporal_ui_write_actions | default(false) }})
+{% endif %}{% if enable_tekton %}Tekton Dashboard {{ ci_dashboard_url }}
+{% endif %}{% if enable_openbao %}OpenBao          http://{{ stack_host }}:{{ ports.openbao }}   init file {{ stack_etc }}/openbao/init.json (root only)
+{% endif %}Routes panel     {{ pac_control_origin | default('') }}/routes
+Admin password:   sudo {{ secret_cmd }} get admin_password
+Panel token:      sudo {{ secret_cmd }} get pac_control_token_owner
+Sign in the agent CLIs once: sudo pac-stack login <cli>   (docs/quickstart.md)

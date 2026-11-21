@@ -1,0 +1,8 @@
+---
+# Unseal OpenBao automatically at boot with the key kept in {{ stack_etc }}/openbao/init.json
+# (root, 0600, on the same host). Convenient, and no stronger than the host's root account.
+# Set false to unseal by hand (`bao operator unseal`) and move init.json somewhere safe.
+openbao_auto_unseal: true
+# TLS: paths on the target to a certificate and key; empty serves plain HTTP.
+openbao_tls_cert: ""
+openbao_tls_key: ""

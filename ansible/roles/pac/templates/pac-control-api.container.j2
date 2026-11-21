@@ -1,0 +1,23 @@
+# Managed by pac-stack.
+[Unit]
+Description=PAC control API and Routes panel (route commands only, no credentials)
+After=network-online.target pac-control-worker.service
+
+[Container]
+ContainerName=pac-control-api
+{% include '_pac.j2' %}
+
+User=2002
+Group=2002
+PodmanArgs=--group-add=2000 --read-only
+Volume={{ stack_root }}/pac/state:/var/lib/pac/state:ro,z
+Volume={{ stack_etc }}/pac-control-auth.json:/etc/pac-control/auth.json:ro,z
+PublishPort={{ bind.pac_control_api }}:{{ ports.pac_control_api }}:8480
+Exec=python -m pac.control_api --routes /etc/pac/routes.yaml --auth /etc/pac-control/auth.json --host 0.0.0.0 --port 8480
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

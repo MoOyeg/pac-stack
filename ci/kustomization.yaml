@@ -1,0 +1,34 @@
+# pac-ci: apply with `kubectl apply -k ci/` after Tekton Pipelines and Dashboard,
+# then ci/tekton/apply-overrides.sh. See ci/README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - manifests/00-namespace.yaml
+  - manifests/10-rbac.yaml
+  - manifests/15-storage.yaml
+  - manifests/16-network-policy.yaml
+  - manifests/20-tasks.yaml
+  - manifests/30-pipeline.yaml
+  - manifests/40-poller.yaml
+  - manifests/50-pruner.yaml
+  - manifests/60-storage-guard.yaml
+configMapGenerator:
+  # Scripts of the poller Deployment and the CronJobs: the name carries a content
+  # hash, so a script change rolls the Deployment.
+  - name: pac-ci-scripts
+    namespace: pac-ci
+    files:
+      - scripts/pacci.py
+      - scripts/poller.py
+      - scripts/prune.py
+      - scripts/storage_guard.py
+  # Scripts mounted by the Tasks: a fixed name, as Tasks reference it literally.
+  - name: pac-ci-lib
+    namespace: pac-ci
+    options:
+      disableNameSuffixHash: true
+    files:
+      - scripts/pacci.py
+      - scripts/config_check.py
+      - scripts/verdict.py
+      - scripts/gitea_status.py

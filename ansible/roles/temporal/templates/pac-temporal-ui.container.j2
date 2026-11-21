@@ -1,0 +1,20 @@
+# Managed by pac-stack.
+[Unit]
+Description=Temporal web UI
+After=pac-temporal.service
+
+[Container]
+ContainerName=pac-temporal-ui
+Image={{ images.temporal_ui }}
+Network=pac-stack.network
+PublishPort={{ bind.temporal_ui }}:{{ ports.temporal_ui }}:8080
+Environment=TEMPORAL_ADDRESS=pac-temporal:7233
+Environment=TEMPORAL_CORS_ORIGINS={{ temporal_ui_url }}
+Environment=TEMPORAL_DISABLE_WRITE_ACTIONS={{ 'false' if temporal_ui_write_actions else 'true' }}
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

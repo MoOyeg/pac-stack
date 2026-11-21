@@ -1,0 +1,115 @@
+# ============================================================================
+# pac-pr: one run per pull-request head commit, started by the poller.
+#
+#   report-start (pending status)
+#   checkout ─ config ─┬─ lint                          (when ci.lint is set)
+#                      └─ tests-merge ─ tests-base      (when ci.compare_base and the merge failed)
+#   finally: test-verdict (summary result, final status, gate)
+#
+# Everything runs against the pull request merged into its base branch. The
+# test-verdict task is a finally task so the summary and the final status are
+# written whatever failed before it; its gate fails only on test results.
+# Pipeline task names are an interface: PAC and the poller read checkout, lint,
+# tests-*, and test-verdict by name (label tekton.dev/pipelineTask).
+# ============================================================================
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: pac-pr
+  namespace: pac-ci
+spec:
+  params:
+    - name: repo
+      description: OWNER/REPO in Gitea
+    - name: pr-number
+    - name: head-sha
+    - name: base-ref
+    - name: status-context
+    - name: run-url
+      description: this run in the Tekton Dashboard (the status links to it)
+  workspaces:
+    - name: source
+    - name: cache
+  tasks:
+    - name: report-start
+      taskRef: {name: pac-ci-status}
+      params:
+        - {name: repo, value: $(params.repo)}
+        - {name: sha, value: $(params.head-sha)}
+        - {name: context, value: $(params.status-context)}
+        - {name: target-url, value: $(params.run-url)}
+        - {name: base-ref, value: $(params.base-ref)}
+
+    - name: checkout
+      taskRef: {name: pac-ci-checkout}
+      params:
+        - {name: repo, value: $(params.repo)}
+        - {name: pr-number, value: $(params.pr-number)}
+        - {name: head-sha, value: $(params.head-sha)}
+        - {name: base-ref, value: $(params.base-ref)}
+      workspaces:
+        - {name: source, workspace: source}
+
+    - name: config
+      runAfter: [checkout]
+      taskRef: {name: pac-ci-config}
+      workspaces:
+        - {name: source, workspace: source}
+
+    - name: lint
+      runAfter: [config]
+      when:
+        - input: $(tasks.config.results.lint)
+          operator: in
+          values: ["true"]
+      taskRef: {name: pac-ci-lint}
+      params:
+        - {name: image, value: $(tasks.config.results.image)}
+      workspaces:
+        - {name: source, workspace: source}
+        - {name: cache, workspace: cache}
+
+    - name: tests-merge
+      runAfter: [config]
+      taskRef: {name: pac-ci-tests}
+      params:
+        - {name: image, value: $(tasks.config.results.image)}
+        - {name: tree, value: merge}
+      workspaces:
+        - {name: source, workspace: source}
+        - {name: cache, workspace: cache}
+
+    - name: tests-base
+      runAfter: [tests-merge]
+      when:
+        - input: $(tasks.config.results.compare-base)
+          operator: in
+          values: ["true"]
+        - input: $(tasks.tests-merge.results.failed)
+          operator: in
+          values: ["true"]
+      taskRef: {name: pac-ci-tests}
+      params:
+        - {name: image, value: $(tasks.config.results.image)}
+        - {name: tree, value: base}
+      workspaces:
+        - {name: source, workspace: source}
+        - {name: cache, workspace: cache}
+
+  finally:
+    - name: test-verdict
+      taskRef: {name: pac-ci-verdict}
+      params:
+        - {name: repo, value: $(params.repo)}
+        - {name: pr-number, value: $(params.pr-number)}
+        - {name: head-sha, value: $(params.head-sha)}
+        - {name: base-ref, value: $(params.base-ref)}
+        - {name: status-context, value: $(params.status-context)}
+        - {name: run-url, value: $(params.run-url)}
+        - {name: checkout-status, value: $(tasks.checkout.status)}
+        - {name: config-status, value: $(tasks.config.status)}
+        - {name: lint-status, value: $(tasks.lint.status)}
+        - {name: tests-merge-status, value: $(tasks.tests-merge.status)}
+        - {name: tests-base-status, value: $(tasks.tests-base.status)}
+      workspaces:
+        - {name: source, workspace: source}

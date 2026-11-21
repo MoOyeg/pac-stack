@@ -1,0 +1,20 @@
+# Managed by pac-stack.
+[Unit]
+Description=OpenProject worker
+After=pac-openproject-db.service pac-openproject-cache.service
+Requires=pac-openproject-db.service
+
+[Container]
+ContainerName=pac-openproject-worker
+{% include '_app.j2' %}
+
+Exec=./docker/prod/worker
+PodmanArgs=--memory=1g
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+# Managed by pac-stack (ansible/roles/pac) from pac_apps. The repository's own pac.yaml,
+# when it has one, overrides the app-level keys (not mirror, remote, forge or CI host).
+version: 1
+repository: {{ app.name }}
+mirror: /var/lib/pac/mirrors/{{ app.name }}.git
+remote: {{ gitea_url_internal }}/{{ app.owner | default(gitea_org) }}/{{ app.name }}.git
+forge: {api: {{ gitea_url_internal }}/api/v1, owner: {{ app.owner | default(gitea_org) }}, repo: {{ app.name }}}
+base_branch: {{ app.base_branch | default('main') }}
+plan_root: {{ app.plan_root | default('') | to_json }}
+instructions: {{ app.instructions | default({}) | to_json }}
+dispositions: {{ app.dispositions | default(['GO', 'CHANGES_REQUESTED', 'NO_GO', 'BLOCKED']) | to_json }}
+ci:
+  required_status: {{ ((ci_status_prefix ~ '/' ~ app.name) if (enable_tekton or external.ci_dashboard_url) else '') | to_json }}
+  wait_minutes: {{ (app.ci | default({})).wait_minutes | default(60) }}
+  dashboard: {{ ci_dashboard_url | default('', true) | to_json }}
+  label_prefix: {{ (ci_k8s_label_prefix ~ '/') | to_json }}
+publish: {branch_prefix: pac/, pr_title: "{item}: {subject}"}
+agents: {{ app.agents | default(pac_default_agents) | to_json }}
+review_rounds: {{ app.review_rounds | default(3) }}
+max_turns: {{ app.max_turns | default(60) }}

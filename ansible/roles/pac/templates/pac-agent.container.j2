@@ -1,0 +1,28 @@
+# Managed by pac-stack. One agent worker per pool: {{ route }}.
+[Unit]
+Description=PAC agent worker for {{ route }} (agent CLIs, no credentials)
+After=network-online.target pac-control-worker.service
+
+[Container]
+ContainerName=pac-agent-{{ route | replace('/', '-') }}
+Image={{ images.pac_agent }}
+Network=pac-stack.network
+Volume={{ stack_etc }}/pac:/etc/pac:ro,z
+User=2001
+Group=2000
+Volume={{ stack_root }}/pac/runs:/var/lib/pac/runs:z
+Volume={{ stack_root }}/pac/tmp:/var/lib/pac/tmp:z
+Volume={{ stack_root }}/pac/agent-home:/home/agent:z
+# A private, bounded /tmp: whatever an agent runs can't fill the host's.
+Tmpfs=/tmp:rw,size={{ pac_agent_tmp_size }},mode=1777
+PodmanArgs=--umask=0002 --pids-limit={{ pac_agents_tasks_max }}
+Exec=python -m pac.worker agent --routes /etc/pac/routes.yaml --pool {{ route }}
+
+[Service]
+# Every agent container shares the slice's memory and task budget.
+Slice=pac-agents.slice
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

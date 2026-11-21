@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# pac-stack -- operate the stack on this host (installed by the deployer). Run with sudo.
+#
+#   pac-stack status              the stack's units and containers
+#   pac-stack login CLI           sign an agent CLI in (claude, codex, agy), interactively
+#   pac-stack logs NAME [-f]      a unit's journal (e.g. pac-control-worker, pac-k3s)
+#   pac-stack pac ARGS...         PAC's CLI (python -m pac.cli): list, status, start, signal, intake
+#   pac-stack secret ARGS...      the secret store (ensure|put|get|has|compose|sync|renew)
+#   pac-stack ci ARGS...          kubectl in the CI cluster
+set -euo pipefail
+cmd=${1:-status}; shift || true
+case "$cmd" in
+  status)
+    systemctl list-units --no-pager --all 'pac-*' | sed '/^$/,$d'
+    echo; podman ps --filter name='^pac-' --format 'table {{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Status{{ '}}' }}' ;;
+  login)
+    cli=${1:?which CLI: {{ pac_clis | join(', ') }}}
+    case "$cli" in
+      claude) hint="run /login inside Claude Code, then /exit" ;;
+      codex)  hint="sign in when asked (or: codex login --device-auth), then exit" ;;
+      agy)    hint="sign in when asked, then exit" ;;
+      *) echo "unknown CLI $cli" >&2; exit 2 ;;
+    esac
+    echo "Starting $cli as the agent user; $hint. The login is kept in {{ stack_root }}/pac/agent-home."
+    exec podman run --rm -it --user 2001:2000 --network {{ stack_network }} \
+      -e HOME=/home/agent -e CLAUDE_CONFIG_DIR=/home/agent/.claude -e CODEX_HOME=/home/agent/.codex \
+      -v {{ stack_root }}/pac/agent-home:/home/agent:z -w /home/agent {{ images.pac_agent }} "$cli" "$@" ;;
+  logs) exec journalctl -u "${1:?unit}.service" --no-pager "${@:2}" ;;
+  pac) exec podman exec -it pac-control-worker python -m pac.cli "$@" ;;
+  secret) exec {{ secret_cmd }} "$@" ;;
+  ci) exec podman exec -it pac-k3s kubectl -n pac-ci "$@" ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
+esac

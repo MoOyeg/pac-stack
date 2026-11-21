@@ -1,0 +1,33 @@
+# Managed by pac-stack.
+[Unit]
+Description=PAC control worker: workflows, tracker, git and forge (holds the credentials)
+After=network-online.target{{ ' pac-temporal.service' if enable_temporal else '' }}
+
+[Container]
+ContainerName=pac-control-worker
+{% include '_pac.j2' %}
+
+User=2000
+Group=2000
+Volume={{ stack_root }}/pac/runs:/var/lib/pac/runs:z
+Volume={{ stack_root }}/pac/state:/var/lib/pac/state:z
+Volume={{ stack_root }}/pac/mirrors:/var/lib/pac/mirrors:z
+Volume={{ stack_root }}/pac/tmp:/var/lib/pac/tmp:z
+Secret=pac-openproject_api_key,type=env,target=PAC_OPENPROJECT_API_KEY
+Secret=pac-gitea_publisher_credentials,type=mount,target=gitea-publisher.credentials,uid=2000,gid=2000,mode=0400
+Environment=PAC_OPENPROJECT_URL={{ openproject_url_internal }}
+Environment=PAC_OPENPROJECT_PROJECT={{ openproject_project }}
+Environment=PAC_OWNER_ID={{ pac_owner_id }}
+Environment="PAC_OWNER_NAME={{ stack_admin_user }}"
+Environment=PAC_GITEA_PUBLISHER_CREDENTIALS=/run/secrets/gitea-publisher.credentials
+Environment=PAC_TEMPORAL_UI={{ temporal_ui_url }}
+Environment=PAC_GROUP=pac
+PodmanArgs=--umask=0002
+Exec=python -m pac.worker control --routes /etc/pac/routes.yaml --apps /etc/pac/apps
+
+[Service]
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

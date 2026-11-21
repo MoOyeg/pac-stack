@@ -1,0 +1,16 @@
+# Managed by pac-stack. Started by pac-temporal-prune.timer.
+[Unit]
+Description=Delete closed PAC workflows Temporal's own retention left behind
+
+[Container]
+ContainerName=pac-temporal-prune
+Image={{ images.pac }}
+Network=pac-stack.network
+User=2000
+Group=2000
+Volume={{ stack_root }}/pac/state:/var/lib/pac/state:z
+Exec=python -m pac_tools.temporal_prune --address {{ temporal_address }} --namespace {{ temporal_namespace }} --apply --receipt /var/lib/pac/state/temporal-prune.json
+
+[Service]
+Type=oneshot
+TimeoutStartSec=10min

@@ -1,0 +1,20 @@
+# Managed by pac-stack (ansible/roles/tekton). ci/README.md describes each key.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pac-ci-config
+  namespace: pac-ci
+data:
+  GITEA_URL: {{ gitea_url_internal | to_json }}
+  GITEA_PUBLIC_URL: {{ gitea_url_public | to_json }}
+  DASHBOARD_URL: {{ ci_dashboard_url | to_json }}
+  REPOS: {{ (pac_apps | map(attribute='owner', default=gitea_org) | zip(pac_apps | map(attribute='name')) | map('join', '/') | join('\n')) | to_json }}
+  STATUS_PREFIX: {{ ci_status_prefix | to_json }}
+  LABEL_PREFIX: {{ ci_label_prefix | to_json }}
+  K8S_LABEL_PREFIX: {{ ci_k8s_label_prefix | to_json }}
+  POLL_SECONDS: "{{ ci_poll_seconds }}"
+  KEEP_COMPLETED: "{{ ci_keep_completed }}"
+  PIPELINE_TIMEOUT: {{ ci_pipeline_timeout | to_json }}
+{% for key, value in (ci_extra_config | default({})).items() %}
+  {{ key }}: {{ value | string | to_json }}
+{% endfor %}

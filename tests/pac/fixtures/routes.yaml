@@ -1,0 +1,31 @@
+# Test fixture: routes with every CLI the tests exercise.
+temporal:
+  address: 127.0.0.1:7233
+  namespace: default
+runs_dir: /var/lib/pac/runs
+state_dir: /var/lib/pac/state
+attempt_scratch_gb: 20
+free_floor_gb: 15
+agent_timeout: 7200
+reviewer_timeout: 3600
+search_attributes: true
+environment:
+  HOME: /home/agent
+  PATH: /usr/local/bin:/usr/bin:/bin
+  TMPDIR: /var/lib/pac/tmp
+routes:
+  claude/a:
+    cli: claude
+    pools:
+      fable:    {models: [claude-fable-5-1], cap: 2}
+      standard: {models: [claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5], cap: 4}
+  codex/a:
+    cli: codex
+    pools:
+      default:  {models: [gpt-6-luna, gpt-6-astra], cap: 3}
+  agy/a:
+    cli: agy
+    pools:
+      flash:    {models: [gemini-3.8-flash-medium], cap: 3}
+      gemini:   {models: [gemini-4-argon-medium], cap: 3}
+      claude:   {models: [claude-sonnet-5-5], cap: 2}

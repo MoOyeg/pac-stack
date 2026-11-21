@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PAC routes</title>
+<link rel="stylesheet" href="/routes/assets/routes.css">
+</head>
+<body>
+<header class="top">
+  <h1>Routes</h1>
+  <p class="sub">Operator control of the native coordinator's agent routes. New assignments only: attempts already running finish.</p>
+  <div class="who" id="who" hidden>
+    <span id="who-text"></span>
+    <button type="button" id="sign-out" class="link">Sign out</button>
+  </div>
+</header>
+
+<div id="banner" role="status" aria-live="polite" class="banner" hidden></div>
+<div id="flash" role="status" aria-live="polite" class="flash" hidden></div>
+
+<section id="sign-in" hidden aria-labelledby="sign-in-h">
+  <h2 id="sign-in-h">Sign in</h2>
+  <form id="sign-in-form" autocomplete="off">
+    <label for="token">Access token</label>
+    <input id="token" name="token" type="password" required autocomplete="off">
+    <button type="submit">Sign in</button>
+    <p id="sign-in-error" class="error" role="alert" hidden></p>
+  </form>
+</section>
+
+<main id="panel" hidden>
+  <p class="legend">
+    <strong>Configured available is not provider verified.</strong>
+    "Available" only means no operator restriction. The provider column shows what the last
+    real attempt reported; <em>unknown</em> means none has verified the route.
+  </p>
+  <div class="table-wrap">
+  <table id="routes" aria-describedby="status-line">
+    <caption class="sr">Configured routes and their effective state</caption>
+    <thead>
+      <tr>
+        <th scope="col">Route</th>
+        <th scope="col">Operator setting</th>
+        <th scope="col">Provider</th>
+        <th scope="col">Effective routing</th>
+        <th scope="col">Until</th>
+        <th scope="col">Worker</th>
+        <th scope="col">Last action</th>
+        <th scope="col">Control</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  </div>
+  <p id="status-line" class="muted"></p>
+  <details id="historical-wrap" hidden>
+    <summary>Historical routes (not in the configuration; they receive no work)</summary>
+    <ul id="historical"></ul>
+  </details>
+</main>
+
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <form method="dialog" id="dialog-form">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-route" class="muted"></p>
+    <fieldset id="cooldown-fields">
+      <legend>Cool down for</legend>
+      <div class="presets" role="radiogroup" aria-label="Cooldown length">
+        <label><input type="radio" name="preset" value="1800"> 30 minutes</label>
+        <label><input type="radio" name="preset" value="3600"> 1 hour</label>
+        <label><input type="radio" name="preset" value="7200"> 2 hours</label>
+        <label><input type="radio" name="preset" value="18000" checked> 5 hours</label>
+        <label><input type="radio" name="preset" value="43200"> 12 hours</label>
+        <label><input type="radio" name="preset" value="86400"> 24 hours</label>
+        <label><input type="radio" name="preset" value="duration"> Custom duration</label>
+        <label><input type="radio" name="preset" value="until"> Until a time</label>
+      </div>
+      <div id="custom-duration" hidden>
+        <label for="dur-n">Length</label>
+        <input id="dur-n" type="number" min="1" max="43200" step="1" value="3">
+        <label for="dur-u" class="sr">Unit</label>
+        <select id="dur-u"><option value="60">minutes</option><option value="3600" selected>hours</option><option value="86400">days</option></select>
+      </div>
+      <div id="custom-until" hidden>
+        <label for="until">Until (<span id="tz-name"></span>)</label>
+        <input id="until" type="datetime-local">
+      </div>
+      <p id="preview" class="muted" aria-live="polite"></p>
+    </fieldset>
+    <label for="reason">Reason (shown to other operators)</label>
+    <textarea id="reason" maxlength="500" rows="3"></textarea>
+    <p id="dialog-error" class="error" role="alert" hidden></p>
+    <div class="buttons">
+      <button type="button" id="dialog-cancel">Cancel</button>
+      <button type="submit" id="dialog-submit" class="primary">Apply</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/routes/assets/routes.js"></script>
+</body>
+</html>

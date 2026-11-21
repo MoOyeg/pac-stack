@@ -1,0 +1,11 @@
+Image={{ images.openproject }}
+Network=pac-stack.network
+Volume={{ stack_root }}/openproject-assets:/var/openproject/assets:Z
+Environment=OPENPROJECT_HTTPS=false OPENPROJECT_HSTS=false
+Environment=OPENPROJECT_HOST__NAME={{ openproject_url_public | regex_replace('^https?://', '') }}
+Environment="OPENPROJECT_ADDITIONAL__HOST__NAMES=127.0.0.1 localhost pac-openproject-web"
+Environment=OPENPROJECT_RAILS__CACHE__STORE=memcache OPENPROJECT_CACHE__MEMCACHE__SERVER=pac-openproject-cache:11211
+Environment=RAILS_MIN_THREADS=2 RAILS_MAX_THREADS=8 IMAP_ENABLED=false
+Secret=pac-openproject_secret_key_base,type=env,target=SECRET_KEY_BASE
+Secret=pac-openproject_database_url,type=env,target=DATABASE_URL
+Secret=pac-openproject_collab_secret,type=env,target=OPENPROJECT_COLLABORATIVE__EDITING__HOCUSPOCUS__SECRET

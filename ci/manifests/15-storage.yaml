@@ -1,0 +1,14 @@
+# A download cache shared by the lint and test steps of every run (pip, and
+# anything honouring XDG_CACHE_HOME). Pull-request code can write to it, which is
+# why only same-repository pull requests are run. Uses the default StorageClass
+# (local-path on k3s). Deleting it is safe; it is recreated empty on the next apply.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pac-ci-cache
+  namespace: pac-ci
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi

@@ -1,0 +1,42 @@
+# Pods that run pull-request code (config reads pac.yaml; lint and tests run the
+# repository's commands) may reach DNS and the public internet (package indexes),
+# and nothing on private networks: not Gitea, not the host, not the LAN. Delete
+# or edit this policy when tests need a private package mirror.
+# k3s enforces NetworkPolicy with its embedded controller.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pac-ci-untrusted-egress
+  namespace: pac-ci
+spec:
+  podSelector:
+    matchLabels:
+      tekton.dev/pipeline: pac-pr
+    matchExpressions:
+      - key: tekton.dev/pipelineTask
+        operator: In
+        values: ["config", "lint", "tests-merge", "tests-base"]
+  # Ingress listed with no rules: no ingress at all. (An explicit `ingress: []` is dropped
+  # by the API server, which makes every apply look like a change.)
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 127.0.0.0/8

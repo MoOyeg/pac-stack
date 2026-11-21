@@ -1,0 +1,59 @@
+:root {
+  --bg: #ffffff; --fg: #1d2330; --muted: #5b6475; --line: #d5d9e2; --card: #f6f7fa;
+  --ok: #0b6b3a; --ok-bg: #dff3e7; --warn: #8a5300; --warn-bg: #fdecc8;
+  --bad: #9b1c1c; --bad-bg: #fbdada; --info: #1d4f91; --info-bg: #dde9f8; --focus: #1d4f91;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #14171f; --fg: #e6e9f0; --muted: #9aa3b5; --line: #2d3342; --card: #1c212c;
+    --ok: #7fe0a6; --ok-bg: #123a25; --warn: #f2c76b; --warn-bg: #3d2d0a;
+    --bad: #ff9c9c; --bad-bg: #4a1717; --info: #8db8f2; --info-bg: #17304f; --focus: #8db8f2; }
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1400px; padding: 16px; background: var(--bg); color: var(--fg);
+  font: 15px/1.45 system-ui, sans-serif; }
+h1 { margin: 0 0 4px; font-size: 1.5rem; }
+.sub, .muted { color: var(--muted); margin: 4px 0; }
+.top { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: baseline; justify-content: space-between; }
+.who { font-size: .9rem; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--fg); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.primary { background: var(--info); color: #fff; border-color: var(--info); }
+button.link { border: 0; background: none; text-decoration: underline; padding: 0; }
+input, select, textarea { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+textarea { width: 100%; }
+.banner, .flash { padding: 10px 14px; border-radius: 6px; margin: 12px 0; }
+.banner.unavailable { background: var(--bad-bg); color: var(--bad); }
+.banner.stale { background: var(--warn-bg); color: var(--warn); }
+.banner.loading { background: var(--info-bg); color: var(--info); }
+.flash.ok { background: var(--ok-bg); color: var(--ok); }
+.flash.rejected, .flash.conflict { background: var(--bad-bg); color: var(--bad); }
+.flash.unknown { background: var(--warn-bg); color: var(--warn); }
+.error { color: var(--bad); }
+.legend { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+td.route b { word-break: break-all; }
+.models { color: var(--muted); font-size: .85rem; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: .85rem; font-weight: 600; }
+.badge.ok { background: var(--ok-bg); color: var(--ok); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.badge.bad { background: var(--bad-bg); color: var(--bad); }
+.badge.info { background: var(--info-bg); color: var(--info); }
+.badge.none { background: var(--card); color: var(--muted); border: 1px solid var(--line); }
+.reason { overflow-wrap: anywhere; font-size: .9rem; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.actions button[aria-pressed="true"] { border-color: var(--fg); font-weight: 700; }
+dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); max-width: 520px; width: calc(100% - 32px); }
+dialog::backdrop { background: rgba(0, 0, 0, .45); }
+fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 12px 0; }
+.presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px 12px; }
+.buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+#sign-in-form { display: grid; gap: 8px; max-width: 360px; }
+@media (max-width: 800px) { thead { display: none; } tr { display: block; border-bottom: 2px solid var(--line); }
+  td { display: block; border: 0; padding: 4px 10px; } td::before { content: attr(data-label) ": "; color: var(--muted); font-size: .8rem; } }

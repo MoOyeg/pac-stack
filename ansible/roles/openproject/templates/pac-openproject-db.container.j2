@@ -1,0 +1,19 @@
+# Managed by pac-stack.
+[Unit]
+Description=PostgreSQL for OpenProject
+
+[Container]
+ContainerName=pac-openproject-db
+Image={{ images.postgres }}
+Network=pac-stack.network
+Volume={{ stack_root }}/openproject-db:/var/lib/postgresql/data:Z
+Secret=pac-openproject_db_password,type=mount,target=db_password,mode=0444
+Environment=POSTGRES_USER=openproject POSTGRES_DB=openproject POSTGRES_PASSWORD_FILE=/run/secrets/db_password
+HealthCmd=pg_isready -U openproject -d openproject
+HealthInterval=5s
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

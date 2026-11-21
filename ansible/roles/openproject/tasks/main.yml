@@ -1,0 +1,133 @@
+---
+- name: Secrets
+  ansible.builtin.command: "{{ secret_cmd }} ensure {{ item.name }} --bytes {{ item.bytes }} {{ '--password' if item.name == 'admin_password' else '' }}"
+  loop:
+    - {name: openproject_db_password, bytes: 24}
+    - {name: openproject_secret_key_base, bytes: 64}
+    - {name: openproject_collab_secret, bytes: 32}
+    - {name: admin_password, bytes: 18}
+    - {name: openproject_api_key, bytes: 32}
+  register: op_secrets
+  changed_when: op_secrets.stdout == 'changed'
+
+- name: Database URL
+  ansible.builtin.command: >-
+    {{ secret_cmd }} compose openproject_database_url
+    'postgres://openproject:{openproject_db_password}@pac-openproject-db/openproject'
+  register: op_dburl
+  changed_when: op_dburl.stdout == 'changed'
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ stack_root }}/openproject-db"
+    - "{{ stack_root }}/openproject-assets"
+    - "{{ stack_root }}/openproject-setup"
+
+- name: Assets belong to OpenProject's user (uid 1000 in the image)
+  ansible.builtin.file:
+    path: "{{ stack_root }}/openproject-assets"
+    owner: "1000"
+    group: "1000"
+
+- name: Setup scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ stack_root }}/openproject-setup/{{ item }}"
+    mode: "0644"
+  loop: [configure.rb, ensure_admin.rb, ensure_tracker.rb]
+
+- name: Tracker configuration (names only, no secrets)
+  ansible.builtin.copy:
+    dest: "{{ stack_root }}/openproject-setup/tracker.json"
+    mode: "0644"
+    content: "{{ tracker | to_nice_json }}\n"
+  vars:
+    tracker:
+      coordinator_login: "{{ openproject_coordinator_login }}"
+      projects: [{identifier: "{{ openproject_project }}", name: "{{ openproject_project_name }}"}]
+      fields: "{{ tracker_default_fields | combine(pac_tracker.fields | default({})) }}"
+      statuses: "{{ pac_tracker.statuses | default({}) }}"
+      work_type: "{{ pac_tracker.work_type | default('Work item') }}"
+
+- name: Containers
+  ansible.builtin.template:
+    src: "{{ item }}.container.j2"
+    dest: "/etc/containers/systemd/{{ item }}.container"
+    mode: "0644"
+  loop: [pac-openproject-db, pac-openproject-cache, pac-openproject-web, pac-openproject-worker, pac-openproject-cron]
+  register: op_units
+
+- name: Load the units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Start the database and cache
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.service"
+    state: started
+  loop: [pac-openproject-db, pac-openproject-cache]
+
+- name: Wait for the database
+  ansible.builtin.command: podman exec pac-openproject-db pg_isready -U openproject -d openproject
+  register: op_db_ready
+  until: op_db_ready.rc == 0
+  retries: 60
+  delay: 2
+  changed_when: false
+
+# OpenProject's seeder migrates and seeds; configure.rb then makes the administrator, the
+# work-item type, statuses, fields, the coordinator account with its API key and the project.
+- name: Seed, migrate and configure the tracker (a few minutes on the first run)
+  ansible.builtin.command: >-
+    podman run --rm --network {{ stack_network }}
+    --secret pac-openproject_secret_key_base,type=env,target=SECRET_KEY_BASE
+    --secret pac-openproject_database_url,type=env,target=DATABASE_URL
+    --secret pac-openproject_collab_secret,type=env,target=OPENPROJECT_COLLABORATIVE__EDITING__HOCUSPOCUS__SECRET
+    --secret pac-admin_password,type=mount,target=openproject_admin_password
+    --secret pac-openproject_api_key,type=mount,target=openproject_api_key
+    -e PAC_ADMIN_LOGIN={{ stack_admin_user }} -e PAC_ADMIN_EMAIL={{ stack_admin_email }}
+    -e OPENPROJECT_HTTPS=false
+    -e OPENPROJECT_HOST__NAME={{ openproject_url_public | regex_replace('^https?://', '') }}
+    -v {{ stack_root }}/openproject-setup:/run/pac:ro,z
+    -v {{ stack_root }}/openproject-setup/tracker.json:/run/pac-config/tracker.json:ro,z
+    {{ images.openproject }}
+    bash -c './docker/prod/seeder && bundle exec rails runner /run/pac/configure.rb'
+  register: op_seed
+  changed_when: >-
+    op_seed.stdout is search('pac: (status|type|field|project|API key|view|role|locked|[0-9]+ workflow)')
+
+- name: Seeder report
+  ansible.builtin.debug:
+    msg: "{{ op_seed.stdout_lines | select('match', '^pac: ') | list }}"
+
+- name: Fail when the tracker setup reported an error
+  ansible.builtin.assert:
+    that:
+      - "op_seed.stdout is not search('pac: [a-z_]+ failed')"
+      - "op_seed.stdout is not search('pac: OpenProject refused')"
+      - "op_seed.stdout is search('pac: owner-id [0-9]+')"
+    fail_msg: "{{ op_seed.stdout_lines | select('search', 'failed|refused') | list }}"
+
+- name: Remember the owner's user id
+  ansible.builtin.copy:
+    dest: "{{ stack_etc }}/openproject-owner-id"
+    content: "{{ op_seed.stdout | regex_search('pac: owner-id ([0-9]+)', '\\1') | first }}\n"
+    mode: "0644"
+
+- name: Start OpenProject
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.service"
+    state: "{{ 'restarted' if op_units.changed or op_secrets.changed or op_dburl.changed else 'started' }}"
+  loop: [pac-openproject-web, pac-openproject-worker, pac-openproject-cron]
+
+- name: Wait for OpenProject
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.openproject }}/health_checks/default"
+  register: op_health
+  until: op_health.status == 200
+  retries: 90
+  delay: 5

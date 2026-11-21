@@ -1,0 +1,23 @@
+# The pac image: control worker, control API, intake CLI and the maintenance tools.
+# Build context: the repository root (podman build -f images/pac/Containerfile .).
+FROM registry.fedoraproject.org/fedora:44@sha256:4f9a6c2f1eef83984ab0a2365fa99b3c080b0b028a02884c42f74ef8cb39e2fc
+
+RUN dnf -y install --setopt=install_weak_deps=False python3 git-core ca-certificates procps-ng findutils \
+    && dnf clean all && rm -rf /var/cache/dnf
+COPY requirements.txt /opt/pac/requirements.txt
+RUN python3 -m venv /opt/pac/venv \
+    && /opt/pac/venv/bin/pip install --no-cache-dir --require-virtualenv -r /opt/pac/requirements.txt
+# Users shared by every pac container; the host's volumes are owned by these IDs.
+#   pac (2000): control worker, owns runs, state and mirrors (group pac, setgid dirs)
+#   agent (2001): agent workers, group pac, no credentials
+#   pac-control (2002): control API, reads state through group pac
+RUN groupadd -g 2000 pac && useradd -u 2000 -g pac -d /var/lib/pac -M -s /sbin/nologin pac \
+    && useradd -u 2001 -g pac -d /home/agent -m -s /bin/bash agent \
+    && groupadd -g 2002 pac-control && useradd -u 2002 -g pac-control -G pac -M -s /sbin/nologin pac-control
+COPY src/ /opt/pac/src/
+RUN python3 -m compileall -q /opt/pac/src && chmod -R a+rX /opt/pac
+ENV PYTHONPATH=/opt/pac/src PATH=/opt/pac/venv/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 PYTHONUNBUFFERED=1
+# Shared files are group-writable so control and agent can both work in a run's checkout.
+WORKDIR /var/lib/pac
+USER pac
+CMD ["python", "-m", "pac.worker", "--help"]

@@ -1,0 +1,7 @@
+---
+# Users of the control API (Routes panel). Each gets an access token kept in the secret
+# store as pac_control_token_<actor>; roles: reader, operator, owner.
+pac_control_users:
+  - {actor: owner, role: owner}
+pac_control_tls: false                  # true when a TLS proxy serves the panel (secure cookies)
+pac_control_origin: "http://{{ stack_host }}:{{ ports.pac_control_api }}"

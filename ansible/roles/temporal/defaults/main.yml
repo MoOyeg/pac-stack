@@ -1,0 +1,4 @@
+---
+# The Temporal UI has no sign-in. Without write actions, anyone who can reach it can look
+# but not cancel, terminate, signal or reset workflows.
+temporal_ui_write_actions: false

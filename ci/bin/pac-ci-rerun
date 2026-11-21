@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Run a pull request's CI again.
+
+  pac-ci-rerun label OWNER/REPO PR      put the rerun label on the pull request; the
+                                         poller reruns its head on the next poll and
+                                         removes the label (Gitea token needed)
+  pac-ci-rerun kube OWNER/REPO PR       copy the pull request's newest PipelineRun under
+                                         a new name, at once (kubectl access needed)
+
+Options:
+  --label-prefix P   Gitea label prefix (default $LABEL_PREFIX or pac-ci/)
+  --k8s-prefix P     Kubernetes label prefix (default $K8S_LABEL_PREFIX or pac-ci.dev)
+  --kubectl CMD      kubectl command (default $PAC_CI_KUBECTL or
+                     "podman exec -i pac-k3s kubectl")
+  --namespace NS     default pac-ci
+
+`label` reads GITEA_URL and the token from GITEA_TOKEN or the file named by
+GITEA_TOKEN_FILE. The label must exist in the repository (or its organization).
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "scripts"))
+import pacci
+
+
+def gitea(method, path, body=None):
+    url = os.environ.get("GITEA_URL", "").rstrip("/")
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token and os.environ.get("GITEA_TOKEN_FILE"):
+        with open(os.environ["GITEA_TOKEN_FILE"]) as stream:
+            token = stream.read().strip()
+    if not url or not token:
+        sys.exit("set GITEA_URL and GITEA_TOKEN (or GITEA_TOKEN_FILE)")
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"{url}/api/v1{path}", data=data, method=method, headers={
+        "Authorization": f"token {token}", "Accept": "application/json",
+        **({"Content-Type": "application/json"} if data else {})})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+    return json.loads(raw) if raw else None
+
+
+def by_label(repo, number, name):
+    owner = repo.split("/", 1)[0]
+    candidates = []
+    for path in (f"/repos/{repo}/labels", f"/orgs/{owner}/labels"):
+        try:
+            candidates += gitea("GET", path + "?limit=200") or []
+        except urllib.error.HTTPError:
+            pass
+    label = next((lb for lb in candidates if lb.get("name") == name), None)
+    if label is None:
+        sys.exit(f"no label {name!r} in {repo} or its organization; create it first")
+    gitea("POST", f"/repos/{repo}/issues/{number}/labels", {"labels": [label["id"]]})
+    print(f"{repo}#{number}: labelled {name}; the poller reruns it on its next poll")
+
+
+def by_kube(repo, number, args):
+    kubectl = shlex.split(args.kubectl) + ["-n", args.namespace]
+    key = lambda name: f"{args.k8s_prefix.rstrip('/')}/{name}"
+    selector = f"{key('repo')}={pacci.repo_label(repo)},{key('pr')}={number}"
+    out = subprocess.run(kubectl + ["get", "pipelineruns", "-l", selector, "-o", "json"],
+                         check=True, capture_output=True, text=True).stdout
+    runs = sorted(json.loads(out)["items"], key=lambda r: r["metadata"]["creationTimestamp"])
+    if not runs:
+        sys.exit(f"no PipelineRun for {repo}#{number}; the poller starts the first one")
+    last = runs[-1]
+    first = re.sub(r"-r[0-9a-f]{6}$", "", last["metadata"]["name"])
+    name = f"{first}-r{os.urandom(3).hex()}"
+    labels = dict(last["metadata"].get("labels") or {})
+    labels = {k: v for k, v in labels.items() if not k.startswith("tekton.dev/")}
+    labels[key("trigger")] = "rerun"
+    spec = json.loads(json.dumps(last["spec"]))
+    spec.pop("status", None)
+    params = spec.get("params") or []
+    for p in params:
+        if p.get("name") == "run-url" and "/pipelineruns/" in p.get("value", ""):
+            p["value"] = p["value"].rsplit("/", 1)[0] + "/" + name
+    run = {"apiVersion": "tekton.dev/v1", "kind": "PipelineRun",
+           "metadata": {"name": name, "namespace": args.namespace, "labels": labels,
+                        "annotations": {k: v for k, v in (last["metadata"].get("annotations") or {}).items()
+                                        if k.startswith(args.k8s_prefix.rstrip("/") + "/")}},
+           "spec": spec}
+    subprocess.run(kubectl + ["create", "-f", "-"], input=json.dumps(run), check=True, text=True)
+    print(f"{repo}#{number}: started {name} (copy of {last['metadata']['name']})")
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("mode", choices=["label", "kube"])
+    parser.add_argument("repo")
+    parser.add_argument("pr", type=int)
+    parser.add_argument("--label-prefix", default=os.environ.get("LABEL_PREFIX", "pac-ci/"))
+    parser.add_argument("--k8s-prefix", default=os.environ.get("K8S_LABEL_PREFIX", "pac-ci.dev"))
+    parser.add_argument("--kubectl", default=os.environ.get("PAC_CI_KUBECTL", "podman exec -i pac-k3s kubectl"))
+    parser.add_argument("--namespace", default="pac-ci")
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
+        sys.exit("REPO must be OWNER/REPO")
+    if args.mode == "label":
+        by_label(args.repo, args.pr, args.label_prefix + "rerun")
+    else:
+        by_kube(args.repo, args.pr, args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

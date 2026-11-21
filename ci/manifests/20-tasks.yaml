@@ -1,0 +1,431 @@
+# ============================================================================
+# The pac-ci Tasks. Images are pinned by tag and digest, except the test image,
+# which the tested repository names in pac.yaml (ci.image). Parameters reach
+# scripts through environment variables, never by substitution into script text,
+# so a branch name or title cannot inject shell or Python.
+#
+# Trust: only report-start, checkout and test-verdict see the Gitea token, and
+# they run no repository code. The steps that do (config, lint, tests-*) get no
+# credentials, no Kubernetes API token (pac-ci-runner) and no route to private
+# networks (16-network-policy.yaml).
+#
+# Workspace layout (source): repo/ = the pull request merged into its base,
+# base/ = the base, lint/ = a second checkout of the merge for the lint task,
+# ci/ = checkout.json, config.json, cmd/*.sh, reports/ (logs, exit codes, JUnit).
+# ============================================================================
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: pac-ci-status
+  namespace: pac-ci
+spec:
+  description: Post the pending commit status for the run.
+  params:
+    - name: repo
+    - name: sha
+    - name: context
+    - name: target-url
+    - name: base-ref
+  steps:
+    - name: post
+      image: docker.io/library/python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+      env:
+        - {name: GITEA_URL, valueFrom: {configMapKeyRef: {name: pac-ci-config, key: GITEA_URL}}}
+        - {name: GITEA_TOKEN, valueFrom: {secretKeyRef: {name: pac-ci-gitea, key: token}}}
+        - {name: REPO, value: $(params.repo)}
+        - {name: SHA, value: $(params.sha)}
+        - {name: CONTEXT, value: $(params.context)}
+        - {name: TARGET_URL, value: $(params.target-url)}
+        - {name: BASE_REF, value: $(params.base-ref)}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+      computeResources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 128Mi}
+      command: ["python3", "/pac-ci-lib/gitea_status.py", "pending"]
+      volumeMounts:
+        - {name: lib, mountPath: /pac-ci-lib, readOnly: true}
+  volumes:
+    - name: lib
+      configMap: {name: pac-ci-lib}
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: pac-ci-checkout
+  namespace: pac-ci
+spec:
+  description: >-
+    Fetch the base branch and the pull request from Gitea and merge the head commit
+    into the base. Exit 128: the fetch failed (infrastructure, retried once by the
+    poller). Exit 1: invalid parameters, the commit left the pull request, or a merge
+    conflict; ci/checkout.json names which. The token is used only for the fetch.
+  params:
+    - name: repo
+    - name: pr-number
+    - name: head-sha
+    - name: base-ref
+  workspaces:
+    - name: source
+  results:
+    - name: base-sha
+    - name: merge-sha
+  steps:
+    - name: checkout
+      image: docker.io/alpine/git:v2.54.0@sha256:ac6c828f15d82775d204d3d75112e1d34af8945da80ccf922713c9891ba68e7a
+      env:
+        - {name: GITEA_URL, valueFrom: {configMapKeyRef: {name: pac-ci-config, key: GITEA_URL}}}
+        - {name: GITEA_TOKEN, valueFrom: {secretKeyRef: {name: pac-ci-gitea, key: token}}}
+        - {name: REPO, value: $(params.repo)}
+        - {name: PR_NUMBER, value: $(params.pr-number)}
+        - {name: HEAD_SHA, value: $(params.head-sha)}
+        - {name: BASE_REF, value: $(params.base-ref)}
+        - {name: W, value: $(workspaces.source.path)}
+        - {name: BASE_SHA_RESULT, value: $(results.base-sha.path)}
+        - {name: MERGE_SHA_RESULT, value: $(results.merge-sha.path)}
+      computeResources:
+        requests: {cpu: 100m, memory: 128Mi}
+        limits: {memory: 1Gi}
+      script: |
+        #!/bin/sh
+        set -u
+        umask 022
+        C="$W/ci"
+        rm -rf "$W/repo" "$W/base" "$W/lint" "$C"
+        mkdir -p "$C/reports" "$C/cmd"
+        fail() {  # kind, exit code, message
+          printf '{"ok": false, "failure": "%s"}\n' "$1" > "$C/checkout.json"
+          printf '%s\n' "$3" > "$C/checkout.txt"
+          echo "$3"
+          chmod -R a+rwX "$W" 2>/dev/null
+          exit "$2"
+        }
+        case "$PR_NUMBER" in ''|*[!0-9]*) fail invalid 1 "bad pull request number" ;; esac
+        printf '%s' "$HEAD_SHA" | grep -Eq '^[0-9a-f]{40}$' || fail invalid 1 "bad head commit"
+        printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || fail invalid 1 "bad repository"
+        git check-ref-format "refs/heads/$BASE_REF" || fail invalid 1 "bad base branch"
+        git config --global --add safe.directory '*'
+        git config --global advice.detachedHead false
+        git config --global init.defaultBranch pac-ci
+        git init -q "$W/repo" && cd "$W/repo" || fail fetch 128 "could not create the repository"
+        # The token travels in an environment-scoped header for this one command.
+        AUTH=$(printf 'pac-ci:%s' "$GITEA_TOKEN" | base64 | tr -d '\n')
+        if ! GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $AUTH" \
+             git fetch -q --no-tags "${GITEA_URL%/}/$REPO.git" \
+               "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF" \
+               "+refs/pull/$PR_NUMBER/head:refs/pull/$PR_NUMBER/head"; then
+          fail fetch 128 "could not fetch $REPO ($BASE_REF and pull request $PR_NUMBER) from Gitea"
+        fi
+        unset AUTH GITEA_TOKEN
+        { git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null \
+          && git merge-base --is-ancestor "$HEAD_SHA" "refs/pull/$PR_NUMBER/head"; } \
+          || fail moved 1 "commit $HEAD_SHA is no longer in pull request $PR_NUMBER; its new head gets its own run"
+        git checkout -q -B pac-ci-merge "refs/remotes/origin/$BASE_REF"
+        BASE_SHA=$(git rev-parse HEAD)
+        if ! git -c user.name=pac-ci -c user.email=pac-ci@invalid merge -q --no-ff --no-edit \
+               -m "pac-ci: pull request $PR_NUMBER merged into $BASE_REF" "$HEAD_SHA" > "$C/merge.log" 2>&1; then
+          git diff --name-only --diff-filter=U > "$C/checkout-conflicts.txt"
+          cat "$C/merge.log"
+          fail conflict 1 "pull request $PR_NUMBER does not merge cleanly into $BASE_REF: $(tr '\n' ' ' < "$C/checkout-conflicts.txt")"
+        fi
+        MERGE_SHA=$(git rev-parse HEAD)
+        git worktree add -q --detach "$W/base" "$BASE_SHA"
+        git worktree add -q --detach "$W/lint" "$MERGE_SHA"
+        printf '{"ok": true, "base_sha": "%s", "merge_sha": "%s", "head_sha": "%s"}\n' \
+          "$BASE_SHA" "$MERGE_SHA" "$HEAD_SHA" > "$C/checkout.json"
+        printf %s "$BASE_SHA" > "$BASE_SHA_RESULT"
+        printf %s "$MERGE_SHA" > "$MERGE_SHA_RESULT"
+        # Test images may run as any user.
+        chmod -R a+rwX "$W"
+        echo "base $BASE_REF $BASE_SHA + head $HEAD_SHA -> merge $MERGE_SHA"
+        git diff --stat "$BASE_SHA" "$MERGE_SHA" | tail -1
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: pac-ci-config
+  namespace: pac-ci
+spec:
+  description: >-
+    Read the ci: section of pac.yaml from the merge and validate it (config_check.py).
+    Results: the test image, whether to lint, whether to compare with the base.
+  workspaces:
+    - name: source
+  results:
+    - name: image
+    - name: lint
+      description: "true | false"
+    - name: compare-base
+      description: "true | false"
+  steps:
+    - name: read
+      image: docker.io/mikefarah/yq:4.53.6@sha256:cfc4eee658595834ef304eadb0c3ea721f3b7cb6404ad8b7cb909cc5b5145b23
+      env:
+        - {name: W, value: $(workspaces.source.path)}
+      computeResources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 256Mi}
+      script: |
+        #!/bin/sh
+        C="$W/ci"
+        rm -f "$C/pac-ci.json" "$C/pac-ci.error"
+        if [ ! -f "$W/repo/pac.yaml" ] || [ -L "$W/repo/pac.yaml" ]; then
+          echo "pac.yaml not found at the repository root" > "$C/pac-ci.error"
+          exit 0
+        fi
+        if ! yq -o=json '.ci' "$W/repo/pac.yaml" > "$C/pac-ci.json" 2> "$C/pac-ci.yq.log"; then
+          { echo "pac.yaml is not valid YAML:"; head -c 800 "$C/pac-ci.yq.log"; } > "$C/pac-ci.error"
+        fi
+        exit 0
+    - name: check
+      image: docker.io/library/python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+      env:
+        - {name: W, value: $(workspaces.source.path)}
+        - {name: IMAGE_RESULT, value: $(results.image.path)}
+        - {name: LINT_RESULT, value: $(results.lint.path)}
+        - {name: COMPARE_RESULT, value: $(results.compare-base.path)}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+      computeResources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 128Mi}
+      command: ["python3", "/pac-ci-lib/config_check.py"]
+      volumeMounts:
+        - {name: lib, mountPath: /pac-ci-lib, readOnly: true}
+  volumes:
+    - name: lib
+      configMap: {name: pac-ci-lib}
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: pac-ci-lint
+  namespace: pac-ci
+spec:
+  description: >-
+    Run ci.setup then ci.lint (sh -e) in a checkout of the merge, in the test image.
+    The run and summary steps always end 0 so the summary result is kept; the gate
+    step then fails the task when lint failed.
+  params:
+    - name: image
+  workspaces:
+    - name: source
+    - name: cache
+  results:
+    - name: summary
+      description: >-
+        compact JSON (v, state, exit, violations: the output lines naming a location,
+        or the last lines, within about 3 KB; files), kept after the pod is pruned
+  steps:
+    - name: run
+      image: $(params.image)
+      env:
+        - {name: W, value: $(workspaces.source.path)}
+        - {name: CI, value: "true"}
+        - {name: PAC_CI, value: "1"}
+        - {name: PAC_CI_TREE, value: merge}
+        - {name: XDG_CACHE_HOME, value: $(workspaces.cache.path)/xdg}
+        - {name: PIP_CACHE_DIR, value: $(workspaces.cache.path)/pip}
+      computeResources:
+        requests: {cpu: 250m, memory: 256Mi}
+        limits: {memory: 2Gi}
+      script: |
+        #!/bin/sh
+        R="$W/ci/reports"
+        rm -f "$R"/lint.*
+        cd "$W/lint" || exit 0
+        if [ -s "$W/ci/cmd/setup.sh" ]; then
+          echo "== setup"
+          sh -e "$W/ci/cmd/setup.sh" > "$R/lint.setup.log" 2>&1
+          rc=$?
+          printf '%s' "$rc" > "$R/lint.setup.exit"
+          tail -n 100 "$R/lint.setup.log"
+          if [ "$rc" -ne 0 ]; then echo "setup exited $rc"; exit 0; fi
+        fi
+        echo "== lint"
+        sh -e "$W/ci/cmd/lint.sh" > "$R/lint.log" 2>&1
+        rc=$?
+        printf '%s' "$rc" > "$R/lint.exit"
+        tail -n 300 "$R/lint.log"
+        echo "lint exited $rc"
+        exit 0
+    - name: summary
+      image: docker.io/library/python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+      env:
+        - {name: W, value: $(workspaces.source.path)}
+        - {name: SUMMARY_RESULT, value: $(results.summary.path)}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+      computeResources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 256Mi}
+      command: ["python3", "/pac-ci-lib/verdict.py", "lint-summary"]
+      volumeMounts:
+        - {name: lib, mountPath: /pac-ci-lib, readOnly: true}
+    - name: gate
+      image: docker.io/library/python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+      env:
+        - {name: W, value: $(workspaces.source.path)}
+      script: |
+        #!/bin/sh
+        rc=$(cat "$W/ci/reports/lint.exit" 2>/dev/null || echo 1)
+        [ "$rc" = 0 ] && exit 0
+        exit 1
+  volumes:
+    - name: lib
+      configMap: {name: pac-ci-lib}
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: pac-ci-tests
+  namespace: pac-ci
+spec:
+  description: >-
+    Run ci.setup then ci.test (sh -e) in one tree (merge = the pull request merged
+    into its base, base = the base) in the test image. Records exit codes, the log
+    and the JUnit reports (ci.junit) under ci/reports/TREE.*. Test failures do not
+    fail this task: the test-verdict task judges them.
+  params:
+    - name: image
+    - name: tree
+      description: merge | base
+  workspaces:
+    - name: source
+    - name: cache
+  results:
+    - name: failed
+      description: "true unless setup and the test command both ended 0"
+  steps:
+    - name: run
+      image: $(params.image)
+      env:
+        - {name: W, value: $(workspaces.source.path)}
+        - {name: TREE, value: $(params.tree)}
+        - {name: FAILED_RESULT, value: $(results.failed.path)}
+        - {name: CI, value: "true"}
+        - {name: PAC_CI, value: "1"}
+        - {name: PAC_CI_TREE, value: $(params.tree)}
+        - {name: XDG_CACHE_HOME, value: $(workspaces.cache.path)/xdg}
+        - {name: PIP_CACHE_DIR, value: $(workspaces.cache.path)/pip}
+      computeResources:
+        requests: {cpu: 500m, memory: 512Mi}
+        limits: {memory: 4Gi}
+      script: |
+        #!/bin/sh
+        case "$TREE" in
+          merge) D="$W/repo" ;;
+          base) D="$W/base" ;;
+          *) echo "tree must be merge or base"; exit 1 ;;
+        esac
+        R="$W/ci/reports"
+        rm -rf "$R/$TREE".*
+        mkdir -p "$R/$TREE.junit"
+        printf true > "$FAILED_RESULT"
+        cd "$D" || exit 0
+        if [ -s "$W/ci/cmd/setup.sh" ]; then
+          echo "== setup ($TREE)"
+          sh -e "$W/ci/cmd/setup.sh" > "$R/$TREE.setup.log" 2>&1
+          rc=$?
+          printf '%s' "$rc" > "$R/$TREE.setup.exit"
+          tail -n 100 "$R/$TREE.setup.log"
+          if [ "$rc" -ne 0 ]; then echo "setup exited $rc"; exit 0; fi
+        fi
+        echo "== test ($TREE)"
+        sh -e "$W/ci/cmd/test.sh" > "$R/$TREE.log" 2>&1
+        rc=$?
+        printf '%s' "$rc" > "$R/$TREE.exit"
+        tail -n 200 "$R/$TREE.log"
+        echo "tests exited $rc"
+        J=$(cat "$W/ci/junit-pattern" 2>/dev/null)
+        if [ -n "$J" ]; then
+          n=0
+          for f in $J; do
+            [ -f "$f" ] || continue
+            n=$((n + 1))
+            cp "$f" "$R/$TREE.junit/$n.xml"
+          done
+          echo "JUnit reports collected: $n"
+        fi
+        [ "$rc" -eq 0 ] && printf false > "$FAILED_RESULT"
+        exit 0
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: pac-ci-verdict
+  namespace: pac-ci
+spec:
+  description: >-
+    The finally task: decide the verdict from everything the run left in the
+    workspace (verdict.py decide), keep the compact summary as a result, post the
+    final commit status, then fail (gate) when the tests failed (1) or the test run
+    did not complete (2). Runs no repository code.
+  params:
+    - name: repo
+    - name: pr-number
+    - name: head-sha
+    - name: base-ref
+    - name: status-context
+    - name: run-url
+    - name: checkout-status
+    - name: config-status
+    - name: lint-status
+    - name: tests-merge-status
+    - name: tests-base-status
+  workspaces:
+    - name: source
+  results:
+    - name: summary
+      description: >-
+        compact verdict JSON (see ci/README.md: verdict, reason, state, exit, SHAs,
+        exit_codes, new_failures, lint, problems; within about 3 KB), kept with the
+        TaskRun after its pod and logs are pruned
+  steps:
+    - name: verdict
+      image: docker.io/library/python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+      env:
+        - {name: W, value: $(workspaces.source.path)}
+        - {name: SUMMARY_RESULT, value: $(results.summary.path)}
+        - {name: REPO, value: $(params.repo)}
+        - {name: PR_NUMBER, value: $(params.pr-number)}
+        - {name: HEAD_SHA, value: $(params.head-sha)}
+        - {name: BASE_REF, value: $(params.base-ref)}
+        - {name: CHECKOUT_STATUS, value: $(params.checkout-status)}
+        - {name: CONFIG_STATUS, value: $(params.config-status)}
+        - {name: LINT_STATUS, value: $(params.lint-status)}
+        - {name: TESTS_MERGE_STATUS, value: $(params.tests-merge-status)}
+        - {name: TESTS_BASE_STATUS, value: $(params.tests-base-status)}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+      computeResources:
+        requests: {cpu: 100m, memory: 128Mi}
+        limits: {memory: 1Gi}
+      command: ["python3", "/pac-ci-lib/verdict.py", "decide"]
+      volumeMounts:
+        - {name: lib, mountPath: /pac-ci-lib, readOnly: true}
+    - name: report
+      image: docker.io/library/python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+      env:
+        - {name: GITEA_URL, valueFrom: {configMapKeyRef: {name: pac-ci-config, key: GITEA_URL}}}
+        - {name: GITEA_TOKEN, valueFrom: {secretKeyRef: {name: pac-ci-gitea, key: token}}}
+        - {name: W, value: $(workspaces.source.path)}
+        - {name: REPO, value: $(params.repo)}
+        - {name: SHA, value: $(params.head-sha)}
+        - {name: CONTEXT, value: $(params.status-context)}
+        - {name: TARGET_URL, value: $(params.run-url)}
+        - {name: BASE_REF, value: $(params.base-ref)}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+      computeResources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 128Mi}
+      command: ["python3", "/pac-ci-lib/gitea_status.py", "final"]
+      volumeMounts:
+        - {name: lib, mountPath: /pac-ci-lib, readOnly: true}
+    - name: gate
+      image: docker.io/library/python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+      env:
+        - {name: W, value: $(workspaces.source.path)}
+      script: |
+        #!/bin/sh
+        # The verdict's code: its step always ends 0 so the summary result is kept.
+        exit "$(cat "$W/ci/reports/verdict.exit" 2>/dev/null || echo 2)"
+  volumes:
+    - name: lib
+      configMap: {name: pac-ci-lib}

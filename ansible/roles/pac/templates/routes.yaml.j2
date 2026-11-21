@@ -1,0 +1,26 @@
+# Managed by pac-stack (ansible/roles/pac). Edit pac_routes in the inventory instead.
+temporal:
+  address: {{ temporal_address }}
+  namespace: {{ temporal_namespace }}
+runs_dir: /var/lib/pac/runs
+state_dir: /var/lib/pac/state
+attempt_scratch_gb: {{ pac_attempt_scratch_gb }}
+free_floor_gb: {{ pac_free_floor_gb }}
+agent_timeout: {{ pac_agent_timeout }}
+reviewer_timeout: {{ pac_reviewer_timeout }}
+search_attributes: {{ enable_temporal | lower }}
+git:
+  author: {{ pac_git_author | to_json }}
+{% if pac_tracker %}
+tracker: {{ pac_tracker | to_json }}
+{% endif %}
+environment:
+  HOME: /home/agent
+  PATH: /opt/pac-cli/bin:/usr/local/bin:/usr/bin:/bin
+  CODEX_HOME: /home/agent/.codex
+  CLAUDE_CONFIG_DIR: /home/agent/.claude
+  DISABLE_AUTOUPDATER: "1"
+  LANG: C.UTF-8
+  TMPDIR: /var/lib/pac/tmp
+  CLAUDE_CODE_TMPDIR: /var/lib/pac/tmp
+routes: {{ pac_routes | to_json }}

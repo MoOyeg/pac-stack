@@ -1,0 +1,71 @@
+---
+- name: CI sources (pipeline, tasks, poller, pruner, storage guard)
+  ansible.posix.synchronize:
+    src: "{{ playbook_dir }}/../ci/"
+    dest: "{{ stack_root }}/k3s/manifests/ci/"
+    delete: true
+    rsync_opts: ["--exclude=__pycache__", "--exclude=bin/"]
+  register: ci_sources
+
+- name: Do the CI resources differ from the cluster
+  ansible.builtin.command: podman exec pac-k3s kubectl diff -k /pac-manifests/ci
+  register: ci_diff
+  changed_when: false
+  failed_when: ci_diff.rc > 1
+
+- name: Apply the CI resources
+  ansible.builtin.command: podman exec pac-k3s kubectl apply -k /pac-manifests/ci
+  register: ci_apply
+  when: ci_diff.rc == 1
+
+# Patches, not a server-side apply: a partial manifest applied server-side drops the
+# release's other settings. Re-applying the release resets them, so this runs every time.
+- name: Tekton settings the CI needs
+  ansible.builtin.command: sh {{ stack_root }}/k3s/manifests/ci/tekton/apply-overrides.sh
+  environment:
+    KUBECTL: podman exec -i pac-k3s kubectl
+  register: ci_overrides
+  changed_when: ci_overrides.stdout_lines | reject('search', '(no change)') | list | length > 0
+
+- name: CI configuration
+  ansible.builtin.template:
+    src: pac-ci-config.yaml.j2
+    dest: "{{ stack_root }}/k3s/manifests/pac-ci-config.yaml"
+    mode: "0644"
+  register: ci_config
+
+- name: Apply it
+  ansible.builtin.command: podman exec pac-k3s kubectl apply -f /pac-manifests/pac-ci-config.yaml
+  when: ci_config.changed or ci_apply.changed
+  changed_when: true
+
+- name: The CI account's Gitea token
+  ansible.builtin.command: "{{ secret_cmd }} get gitea_ci_token"
+  register: ci_token
+  changed_when: false
+  no_log: true
+
+- name: Token secret (read from stdin, never on a command line)
+  ansible.builtin.shell: >-
+    podman exec -i pac-k3s sh -c 'kubectl -n pac-ci create secret generic pac-ci-gitea
+    --from-file=token=/dev/stdin --dry-run=client -o yaml | kubectl apply -f -'
+  args:
+    stdin: "{{ ci_token.stdout }}"
+    stdin_add_newline: false
+  register: ci_secret
+  changed_when: "'unchanged' not in ci_secret.stdout"
+  no_log: true
+
+- name: Restart the poller to read a changed configuration
+  ansible.builtin.command: podman exec pac-k3s kubectl -n pac-ci rollout restart deployment/pac-ci-poller
+  when: ci_config.changed or ci_secret.changed or ci_sources.changed
+
+- name: Wait for the poller
+  ansible.builtin.command: podman exec pac-k3s kubectl -n pac-ci rollout status deployment/pac-ci-poller --timeout=300s
+  changed_when: false
+
+- name: Rerun helper on the host
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../ci/bin/pac-ci-rerun"
+    dest: /usr/local/bin/pac-ci-rerun
+    mode: "0755"

@@ -1,0 +1,33 @@
+---
+# pac-stack: the whole stack on one Podman host. Run it with ./deploy.sh (in a container).
+# Each component can be switched off (enable_*) and replaced by an existing service.
+- name: pac-stack
+  hosts: all
+  become: true
+  roles:
+    - role: base
+      tags: [base]
+    - role: openbao
+      tags: [openbao]
+      when: enable_openbao
+    - role: temporal
+      tags: [temporal]
+      when: enable_temporal
+    - role: openproject
+      tags: [openproject]
+      when: enable_openproject
+    - role: gitea
+      tags: [gitea]
+      when: enable_gitea
+    - role: tekton
+      tags: [tekton]
+      when: enable_tekton
+    - role: pac
+      tags: [pac]
+    - role: maintenance
+      tags: [maintenance]
+  post_tasks:
+    - name: Where everything is
+      ansible.builtin.debug:
+        msg: "{{ lookup('ansible.builtin.template', 'summary.j2') | split('\n') }}"
+      tags: [always]

@@ -1,0 +1,159 @@
+---
+# Defaults for every role. Override them in your inventory (inventory/group_vars/all.yml);
+# docs/configuration.md describes each one.
+
+# ---- Where and how the stack runs --------------------------------------------------------
+# The name or address people and other hosts use to reach the stack. Every link the
+# stack hands out (pull requests, CI runs, tracker items) is built from it.
+stack_host: "{{ ansible_host | default(inventory_hostname) }}"
+# Address the published ports listen on: 0.0.0.0 for the network, 127.0.0.1 for local only.
+stack_bind_address: "0.0.0.0"
+stack_root: /var/lib/pac-stack          # all persistent data
+stack_etc: /etc/pac-stack               # configuration and the local secret store
+stack_network: pac-stack                # the Podman network every container joins
+stack_firewalld: true                   # open the published ports when firewalld runs
+stack_admin_user: pacadmin              # administrator of OpenProject and Gitea (and the PAC owner)
+stack_admin_email: "pacadmin@example.invalid"
+
+# ---- Components: each can be left out and replaced by an existing service ---------------
+enable_openbao: true
+enable_temporal: true
+enable_openproject: true
+enable_gitea: true
+enable_tekton: true
+
+# ---- Published ports ---------------------------------------------------------------------
+ports:
+  openbao: 8200
+  temporal: 7233
+  temporal_ui: 8233
+  openproject: 8080
+  gitea: 3000
+  tekton_dashboard: 9097
+  pac_control_api: 8480
+# Per-service listen address. Temporal's gRPC port has no authentication, so it stays local
+# unless you set it; PAC's own containers reach it over the Podman network either way.
+bind:
+  openbao: "{{ stack_bind_address }}"
+  temporal: "127.0.0.1"
+  temporal_ui: "{{ stack_bind_address }}"
+  openproject: "{{ stack_bind_address }}"
+  gitea: "{{ stack_bind_address }}"
+  tekton_dashboard: "{{ stack_bind_address }}"
+  pac_control_api: "{{ stack_bind_address }}"
+
+# ---- Existing services, used when a component is disabled --------------------------------
+external:
+  openbao_addr: ""            # https://bao.example:8200; token in {{ stack_etc }}/openbao/deployer-token
+  temporal_address: ""        # host:7233
+  temporal_ui_url: ""
+  openproject_url: ""         # https://openproject.example (API key: secret openproject_api_key)
+  openproject_owner_id: ""    # the OpenProject user id PAC mentions when it needs a decision
+  gitea_url: ""               # https://gitea.example (tokens: secrets gitea_{reader,publisher,ci}_token)
+  ci_dashboard_url: ""        # read-only Tekton Dashboard, for CI failure evidence
+
+# ---- Images (tag and digest; the digest wins) --------------------------------------------
+images:
+  postgres: docker.io/library/postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+  temporal_server: docker.io/temporalio/server:1.32.1@sha256:acecbab5b0b8ae9cf4012b508866ca97feda3709577bf157b537239f40029049
+  temporal_admin_tools: docker.io/temporalio/admin-tools:1.32.1@sha256:9ef0dc5b063bf4ffd5c1512de72e0e73e225bd2c7006a18ce69bd592a8862a83
+  temporal_ui: docker.io/temporalio/ui:2.57.0@sha256:d944f959d0923c35cd991a17a0edbe087770eff843724b181933e0cfdd563ab2
+  openproject: docker.io/openproject/openproject:17-slim@sha256:0b8d05e44fbe5a20b9126fbc98f24b8e6b8d540803d52135707f79b50cf584d7
+  memcached: docker.io/library/memcached:1.6-alpine@sha256:9057793717e87e054636eaf06cf8ec2792a3ad164ad9e8bcae1e90241ea73fb0
+  gitea: docker.gitea.com/gitea:28.3.0-rootless@sha256:40c5a68a0463c0940e1ae32626c8300dd0572f3558e390073ad8379ca67c0e1d
+  openbao: quay.io/openbao/openbao:2.7.2@sha256:5046911075e137e154ce49ab051502f4ec7cf367d484ae4a4dce665d9b90561f
+  k3s: docker.io/rancher/k3s:v1.37.2-k3s1@sha256:21ea6e0fac4e3930c2ce8aa40ddd41a8b18cb3e9a0222c030dc005e7e88c4332
+  # Built on the target from this repository (images/).
+  pac: localhost/pac-stack/pac:latest
+  pac_agent: localhost/pac-stack/pac-agent:latest
+
+# ---- Tekton release files, checked against their SHA-256 ----------------------------------
+tekton_pipelines_version: v1.18.0
+tekton_pipelines_sha256: 029c8400e42d0fcd4fc669140d382af1f1d8ae86202b710d6197ae22bd48be5f
+tekton_dashboard_version: v0.74.0
+tekton_dashboard_sha256: a1ccea1fbdb0084b7fe7fa3f5adeca56dd1e17dcba64ff683a4b41ffc2970c5e
+
+# ---- Temporal ----------------------------------------------------------------------------
+temporal_namespace: default
+temporal_retention: 30d
+
+# ---- OpenProject: the project PAC's work items live in ------------------------------------
+openproject_project: pac                # identifier
+openproject_project_name: "PAC work"
+openproject_coordinator_login: pac-coordinator
+openproject_memory: 3g
+
+# ---- Gitea -------------------------------------------------------------------------------
+gitea_org: pac                          # organization owning repositories the deployer creates
+gitea_reader_user: pac-reader           # read-only: mirrors
+gitea_publisher_user: pac-publisher     # write: pushes pac/ branches, opens pull requests
+gitea_ci_user: pac-ci                   # CI: reads pull requests, posts commit statuses
+
+# ---- CI (Tekton in k3s) ------------------------------------------------------------------
+ci_status_prefix: pac-ci                # commit status context: <prefix>/<repo>
+ci_label_prefix: pac-ci/                # Gitea labels, e.g. pac-ci/rerun
+ci_k8s_label_prefix: pac-ci.dev         # Kubernetes labels on PipelineRuns
+ci_keep_completed: 5                    # finished PipelineRuns kept (with their pods and logs)
+ci_poll_seconds: 30
+ci_pipeline_timeout: 2h
+
+# ---- PAC ---------------------------------------------------------------------------------
+# The repositories PAC works on. Each entry:
+#   name: example-app              repository name (also the app's name in PAC)
+#   owner: pac                     Gitea owner (default gitea_org)
+#   create: true                   create the repository in Gitea if missing (default false)
+#   base_branch: main
+#   plan_root: docs/plans          where plan-only items write (optional)
+#   instructions: {implementer: [AGENTS.md], reviewer: [REVIEW.md]}   files in the repo
+#   agents: {implementer: [...], reviewer: [...]}  route order (default pac_default_agents)
+#   ci: {wait_minutes: 60}
+pac_apps: []
+pac_default_agents:
+  implementer: [claude:claude-opus-5-5, codex:gpt-6-luna]
+  reviewer: [codex:gpt-6-luna, claude:claude-opus-5-5]
+  scout: []
+# Agent CLIs and their pools: cli/account -> pools {name: {models: [...], cap: N}}.
+# One agent container runs per pool. Sign each CLI in once (docs/quickstart.md).
+pac_routes:
+  claude/a:
+    cli: claude
+    pools:
+      standard: {models: [claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5], cap: 2}
+  codex/a:
+    cli: codex
+    pools:
+      default: {models: [gpt-6-luna, gpt-6-astra], cap: 2}
+pac_clis: "{{ pac_routes.values() | map(attribute='cli') | unique | list }}"
+pac_cli_refresh: false                  # rebuild the agent image to pick up new CLI versions
+pac_git_author: "pac <pac@{{ stack_host }}>"
+pac_intake_minutes: 5                   # how often Intake looks for ticked items; 0 = off
+pac_agent_timeout: 7200
+pac_reviewer_timeout: 3600
+# Limits every agent attempt shares (systemd slice) and per attempt.
+pac_agents_memory_high: 7G
+pac_agents_memory_max: 8G
+pac_agents_tasks_max: 4096
+pac_agent_tmp_size: 2G
+pac_attempt_scratch_gb: 20
+pac_free_floor_gb: 15
+# Tracker names, when an existing project uses different ones (pac.tracker.DEFAULT_*).
+pac_tracker: {}
+pac_mirror_sync_minutes: 10
+
+# ---- Maintenance -------------------------------------------------------------------------
+maintenance_temporal_prune: "*:05,35"   # systemd OnCalendar; closed PAC workflows past retention
+maintenance_branch_cleanup: "02:30"     # merged pac/ branches in Gitea
+maintenance_branch_min_age_days: 3
+
+# ---- Derived endpoints (normally not set by hand) ------------------------------------------
+# Inside the Podman network containers reach each other by name; the public URLs use stack_host.
+temporal_address: "{{ 'pac-temporal:7233' if enable_temporal else external.temporal_address }}"
+temporal_ui_url: "{{ ('http://' ~ stack_host ~ ':' ~ ports.temporal_ui) if enable_temporal else external.temporal_ui_url }}"
+openproject_url_internal: "{{ 'http://pac-openproject-web:8080' if enable_openproject else external.openproject_url }}"
+openproject_url_public: "{{ ('http://' ~ stack_host ~ ':' ~ ports.openproject) if enable_openproject else external.openproject_url }}"
+gitea_url_internal: "{{ 'http://pac-gitea:3000' if enable_gitea else external.gitea_url }}"
+gitea_url_public: "{{ ('http://' ~ stack_host ~ ':' ~ ports.gitea) if enable_gitea else external.gitea_url }}"
+ci_dashboard_url: "{{ ('http://' ~ stack_host ~ ':' ~ ports.tekton_dashboard) if enable_tekton else external.ci_dashboard_url }}"
+openbao_addr: "{{ ('http://127.0.0.1:' ~ ports.openbao) if enable_openbao else external.openbao_addr }}"
+secret_backend: "{{ 'openbao' if (enable_openbao or external.openbao_addr) else 'file' }}"
+secret_cmd: /usr/local/libexec/pac-stack/secret

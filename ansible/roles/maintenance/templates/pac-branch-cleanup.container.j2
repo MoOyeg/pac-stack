@@ -1,0 +1,17 @@
+# Managed by pac-stack. Started by pac-branch-cleanup.timer.
+[Unit]
+Description=Delete Gitea branches already contained in the base branch
+
+[Container]
+ContainerName=pac-branch-cleanup
+Image={{ images.pac }}
+Network=pac-stack.network
+User=2000
+Group=2000
+Secret=pac-gitea_publisher_credentials,type=mount,target=gitea-publisher.credentials,uid=2000,gid=2000,mode=0400
+Environment=GITEA_CREDENTIALS=/run/secrets/gitea-publisher.credentials
+Exec=python -m pac_tools.branch_cleanup --url {{ gitea_url_internal }} --min-age-days {{ maintenance_branch_min_age_days }} --apply {% for app in pac_apps %} --repo {{ app.owner | default(gitea_org) }}/{{ app.name }}{% endfor %}
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30min

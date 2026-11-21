@@ -1,0 +1,11 @@
+---
+- name: "Stop {{ unit_path | basename }}"
+  ansible.builtin.systemd_service:
+    name: "{{ unit_path | basename | splitext | first }}.service"
+    state: stopped
+  failed_when: false
+
+- name: "Remove {{ unit_path | basename }}"
+  ansible.builtin.file:
+    path: "{{ unit_path }}"
+    state: absent

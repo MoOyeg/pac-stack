@@ -1,0 +1,99 @@
+# Service accounts, least privilege.
+#
+# pac-ci-runner: every TaskRun pod. No Kubernetes API token at all: steps that run
+# pull-request code must not reach the API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pac-ci-runner
+  namespace: pac-ci
+automountServiceAccountToken: false
+---
+# pac-ci-poller: reads and creates PipelineRuns, reads TaskRuns (to tell an
+# infrastructure failure from a result and to reconcile statuses).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pac-ci-poller
+  namespace: pac-ci
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pac-ci-poller
+  namespace: pac-ci
+rules:
+  - apiGroups: ["tekton.dev"]
+    resources: ["pipelineruns"]
+    verbs: ["get", "list", "create"]
+  - apiGroups: ["tekton.dev"]
+    resources: ["taskruns"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pac-ci-poller
+  namespace: pac-ci
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pac-ci-poller}
+subjects:
+  - {kind: ServiceAccount, name: pac-ci-poller, namespace: pac-ci}
+---
+# pac-ci-pruner: lists and deletes PipelineRuns (deletion cascades to TaskRuns,
+# pods and workspace PVCs through owner references).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pac-ci-pruner
+  namespace: pac-ci
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pac-ci-pruner
+  namespace: pac-ci
+rules:
+  - apiGroups: ["tekton.dev"]
+    resources: ["pipelineruns"]
+    verbs: ["list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pac-ci-pruner
+  namespace: pac-ci
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pac-ci-pruner}
+subjects:
+  - {kind: ServiceAccount, name: pac-ci-pruner, namespace: pac-ci}
+---
+# pac-ci-storage-guard: reads and patches exactly the k3s local-path ConfigMap and
+# Deployment in kube-system (see ci/scripts/storage_guard.py).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pac-ci-storage-guard
+  namespace: pac-ci
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pac-ci-storage-guard
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["local-path-config"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["local-path-provisioner"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pac-ci-storage-guard
+  namespace: kube-system
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pac-ci-storage-guard}
+subjects:
+  - {kind: ServiceAccount, name: pac-ci-storage-guard, namespace: pac-ci}

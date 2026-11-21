@@ -1,0 +1,3 @@
+---
+gitea_force_private: true               # every repository private, whatever the API asks
+gitea_require_signin: true              # nothing visible to signed-out visitors

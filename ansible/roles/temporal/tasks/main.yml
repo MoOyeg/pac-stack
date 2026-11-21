@@ -1,0 +1,94 @@
+---
+- name: Database password
+  ansible.builtin.command: "{{ secret_cmd }} ensure temporal_db_password"
+  register: temporal_secret
+  changed_when: temporal_secret.stdout == 'changed'
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0750"
+  loop:
+    - "{{ stack_root }}/temporal-db"
+    - "{{ stack_root }}/temporal-config"
+
+- name: Configuration files
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ stack_root }}/temporal-config/{{ item }}"
+    mode: "0644"
+  loop: [temporal-db.sql, dynamic.yaml, entrypoint.sh, schema.sh]
+  register: temporal_files
+
+- name: Containers
+  ansible.builtin.template:
+    src: "{{ item }}.container.j2"
+    dest: "/etc/containers/systemd/{{ item }}.container"
+    mode: "0644"
+  loop: [pac-temporal-db, pac-temporal, pac-temporal-ui]
+  register: temporal_units
+
+- name: Load the units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Start the database
+  ansible.builtin.systemd_service:
+    name: pac-temporal-db.service
+    state: started
+
+- name: Wait for the database
+  ansible.builtin.command: podman exec pac-temporal-db pg_isready -U temporal -d temporal
+  register: temporal_db_ready
+  until: temporal_db_ready.rc == 0
+  retries: 60
+  delay: 2
+  changed_when: false
+
+- name: Create or update the schemas
+  ansible.builtin.command: >-
+    podman run --rm --network {{ stack_network }}
+    --secret pac-temporal_db_password,type=mount,target=temporal_password
+    -v {{ stack_root }}/temporal-config/schema.sh:/scripts/schema.sh:ro,z
+    --entrypoint sh {{ images.temporal_admin_tools }} /scripts/schema.sh
+  register: temporal_schema
+  changed_when: "'UpdateSchemaTask' in temporal_schema.stdout + temporal_schema.stderr and 'Schema updated' in temporal_schema.stdout + temporal_schema.stderr"
+
+- name: Start Temporal and its UI
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.service"
+    state: "{{ 'restarted' if temporal_units.changed or temporal_files.changed else 'started' }}"
+  loop: [pac-temporal, pac-temporal-ui]
+
+- name: Namespace and search attributes
+  vars:
+    tctl: >-
+      podman run --rm --network {{ stack_network }} {{ images.temporal_admin_tools }}
+      temporal --address pac-temporal:7233
+  block:
+    - name: Wait for the frontend
+      ansible.builtin.command: "{{ tctl }} operator cluster health"
+      register: temporal_health
+      until: temporal_health.rc == 0 and 'SERVING' in temporal_health.stdout
+      retries: 60
+      delay: 3
+      changed_when: false
+    - name: Does the namespace exist
+      ansible.builtin.command: "{{ tctl }} operator namespace describe --namespace {{ temporal_namespace }}"
+      register: temporal_ns
+      failed_when: false
+      changed_when: false
+    - name: Create the namespace
+      ansible.builtin.command: "{{ tctl }} operator namespace create --namespace {{ temporal_namespace }} --retention {{ temporal_retention }}"
+      when: temporal_ns.rc != 0
+    - name: Search attributes present
+      ansible.builtin.command: "{{ tctl }} operator search-attribute list --namespace {{ temporal_namespace }} --output json"
+      register: temporal_sa_list
+      changed_when: false
+    - name: Create the missing search attributes
+      ansible.builtin.command: >-
+        {{ tctl }} operator search-attribute create --namespace {{ temporal_namespace }}
+        --name {{ item }} --type Keyword
+      loop: [PacItem, PacRepo, PacStage, PacRoute]
+      when: item not in temporal_sa_list.stdout

@@ -1,0 +1,14 @@
+# The deployer: Ansible and an SSH client in a container, so nothing needs installing on
+# the machine you deploy from. ./deploy.sh builds and runs it.
+FROM registry.fedoraproject.org/fedora-minimal:44@sha256:51912d3c727c1ac964470150ba280b3a0192ced3c622c78b7b68fe8d55d73fee
+RUN microdnf -y install --setopt=install_weak_deps=0 python3 python3-pip openssh-clients sshpass rsync tar \
+    && microdnf clean all
+RUN python3 -m pip install --no-cache-dir ansible-core==2.21.6
+COPY deployer/py315-compat.py /tmp/py315-compat.py
+RUN python3 /tmp/py315-compat.py
+COPY ansible/requirements.yml /tmp/requirements.yml
+RUN ansible-galaxy collection install -r /tmp/requirements.yml -p /usr/share/ansible/collections
+COPY deployer/entrypoint.sh /usr/local/bin/entrypoint.sh
+ENV ANSIBLE_CONFIG=/stack/ansible/ansible.cfg ANSIBLE_FORCE_COLOR=1 ANSIBLE_LOCAL_TEMP=/tmp/ansible-local
+WORKDIR /stack/ansible
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

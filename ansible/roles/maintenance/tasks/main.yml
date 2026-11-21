@@ -1,0 +1,54 @@
+---
+- name: Pruner containers
+  ansible.builtin.template:
+    src: "{{ item }}.container.j2"
+    dest: "/etc/containers/systemd/{{ item }}.container"
+    mode: "0644"
+  loop: "{{ ['pac-temporal-prune'] + (['pac-branch-cleanup'] if pac_apps | length > 0 else []) }}"
+
+- name: Timers
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name }}.timer"
+    mode: "0644"
+    content: |
+      # Managed by pac-stack.
+      [Unit]
+      Description={{ item.description }}
+      [Timer]
+      OnCalendar={{ item.when }}
+      RandomizedDelaySec={{ item.jitter }}
+      Persistent=true
+      [Install]
+      WantedBy=timers.target
+  loop: "{{ timers }}"
+  vars:
+    timers: "{{ [t_temporal, t_images] + ([t_branches] if pac_apps | length > 0 else []) }}"
+    t_temporal: {name: pac-temporal-prune, when: "{{ maintenance_temporal_prune }}", jitter: 0,
+                 description: "Prune closed PAC workflows past Temporal retention"}
+    t_branches: {name: pac-branch-cleanup, when: "{{ maintenance_branch_cleanup }}", jitter: 10m,
+                 description: "Delete merged pac/ branches in Gitea"}
+    t_images: {name: pac-image-prune, when: weekly, jitter: 1h,
+               description: "Remove dangling container images (old builds of the pac images)"}
+
+- name: Image prune service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pac-image-prune.service
+    mode: "0644"
+    content: |
+      # Managed by pac-stack. Dangling images only: nothing a container uses or a tag names.
+      [Unit]
+      Description=Remove dangling container images
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/podman image prune --force
+
+- name: Load the units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Timers on
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.timer"
+    enabled: true
+    state: started
+  loop: "{{ ['pac-temporal-prune', 'pac-image-prune'] + (['pac-branch-cleanup'] if pac_apps | length > 0 else []) }}"

@@ -1,0 +1,24 @@
+# Managed by pac-stack.
+[Unit]
+Description=OpenProject web
+After=pac-openproject-db.service pac-openproject-cache.service
+Requires=pac-openproject-db.service
+
+[Container]
+ContainerName=pac-openproject-web
+{% include '_app.j2' %}
+
+Exec=./docker/prod/web
+PublishPort={{ bind.openproject }}:{{ ports.openproject }}:8080
+PodmanArgs=--memory={{ openproject_memory }}
+HealthCmd=curl -fsS http://localhost:8080/health_checks/default
+HealthInterval=30s
+HealthStartPeriod=120s
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,82 @@
+---
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0750"
+  loop:
+    - "{{ stack_root }}/k3s"
+    - "{{ stack_root }}/k3s/data"
+    - "{{ stack_root }}/k3s/etc"
+    - "{{ stack_root }}/k3s/manifests"
+
+- name: k3s container
+  ansible.builtin.template:
+    src: pac-k3s.container.j2
+    dest: /etc/containers/systemd/pac-k3s.container
+    mode: "0644"
+  register: k3s_unit
+
+- name: Load the unit
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Start k3s
+  ansible.builtin.systemd_service:
+    name: pac-k3s.service
+    state: "{{ 'restarted' if k3s_unit.changed else 'started' }}"
+
+- name: Wait for the node
+  ansible.builtin.command: podman exec pac-k3s kubectl get node pac-ci -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+  register: k3s_ready
+  until: k3s_ready.rc == 0 and k3s_ready.stdout == 'True'
+  retries: 60
+  delay: 5
+  changed_when: false
+
+- name: Tekton release files (checked against their SHA-256)
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    dest: "{{ stack_root }}/k3s/manifests/{{ item.name }}"
+    checksum: "sha256:{{ item.sha256 }}"
+    mode: "0644"
+  loop:
+    - name: 00-tekton-pipelines.yaml
+      url: "https://github.com/tektoncd/pipeline/releases/download/{{ tekton_pipelines_version }}/release.yaml"
+      sha256: "{{ tekton_pipelines_sha256 }}"
+    - name: 10-tekton-dashboard.yaml
+      url: "https://github.com/tektoncd/dashboard/releases/download/{{ tekton_dashboard_version }}/release.yaml"
+      sha256: "{{ tekton_dashboard_sha256 }}"
+  register: tekton_release
+
+- name: Is Tekton installed
+  ansible.builtin.command: podman exec pac-k3s kubectl -n tekton-pipelines get deployment tekton-pipelines-controller tekton-dashboard
+  register: tekton_present
+  changed_when: false
+  failed_when: false
+
+# Only on a new or changed release: the CI's settings below patch the release's objects, so
+# re-applying an unchanged release would undo them and redo them on every run.
+- name: Install Tekton Pipelines and the read-only Dashboard
+  ansible.builtin.command: podman exec pac-k3s kubectl apply --server-side --force-conflicts -f /pac-manifests/{{ item.item.name }}
+  loop: "{{ tekton_release.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: item.changed or tekton_present.rc != 0
+
+- name: Wait for Tekton's webhook and controller
+  ansible.builtin.command: >-
+    podman exec pac-k3s kubectl -n tekton-pipelines rollout status
+    deployment/{{ item }} --timeout=300s
+  loop: [tekton-pipelines-webhook, tekton-pipelines-controller, tekton-dashboard]
+  changed_when: false
+
+- name: Publish the Dashboard on a node port (the container publishes it on the host)
+  ansible.builtin.command: >-
+    podman exec pac-k3s kubectl -n tekton-pipelines patch service tekton-dashboard --type merge
+    -p '{"spec":{"type":"NodePort","ports":[{"name":"http","port":9097,"targetPort":9097,"nodePort":30097}]}}'
+  register: dash_patch
+  changed_when: "'no change' not in dash_patch.stdout"
+
+- name: The pac CI
+  ansible.builtin.include_tasks: ci.yml

@@ -1,0 +1,69 @@
+---
+- name: Administrator password
+  ansible.builtin.command: "{{ secret_cmd }} ensure admin_password --bytes 18 --password"
+  register: gitea_admin_secret
+  changed_when: gitea_admin_secret.stdout == 'changed'
+
+- name: Directories (owned by the image's git user, uid 1000)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "1000"
+    group: "1000"
+    mode: "0750"
+  loop:
+    - "{{ stack_root }}/gitea"
+    - "{{ stack_root }}/gitea/data"
+    - "{{ stack_root }}/gitea/config"
+
+- name: Container
+  ansible.builtin.template:
+    src: pac-gitea.container.j2
+    dest: /etc/containers/systemd/pac-gitea.container
+    mode: "0644"
+  register: gitea_unit
+
+- name: Load the unit
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Start Gitea
+  ansible.builtin.systemd_service:
+    name: pac-gitea.service
+    state: "{{ 'restarted' if gitea_unit.changed else 'started' }}"
+
+- name: Wait for Gitea
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.gitea }}/api/healthz"
+  register: gitea_health
+  until: gitea_health.status == 200
+  retries: 60
+  delay: 3
+
+- name: Read the administrator password
+  ansible.builtin.command: "{{ secret_cmd }} get admin_password"
+  register: gitea_admin_pw
+  changed_when: false
+  no_log: true
+
+- name: Create the administrator
+  ansible.builtin.command:
+    argv: [podman, exec, pac-gitea, gitea, admin, user, create, --admin, --username, "{{ stack_admin_user }}",
+           --email, "{{ stack_admin_email }}", --password, "{{ gitea_admin_pw.stdout }}", --must-change-password=false]
+  register: gitea_admin
+  changed_when: gitea_admin.rc == 0
+  failed_when: gitea_admin.rc != 0 and 'already exists' not in gitea_admin.stderr + gitea_admin.stdout
+  no_log: true
+
+- name: Keep the administrator's password in step with the secret store
+  ansible.builtin.command:
+    argv: [podman, exec, pac-gitea, gitea, admin, user, change-password, --username, "{{ stack_admin_user }}",
+           --password, "{{ gitea_admin_pw.stdout }}", --must-change-password=false]
+  when: gitea_admin.rc != 0
+  changed_when: false
+  no_log: true
+
+- name: Accounts, organization and repositories
+  ansible.builtin.include_tasks: api.yml
+  vars:
+    api: "http://127.0.0.1:{{ ports.gitea }}/api/v1"

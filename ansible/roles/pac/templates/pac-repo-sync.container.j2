@@ -1,0 +1,17 @@
+# Managed by pac-stack. Started by pac-repo-sync.timer.
+[Unit]
+Description=Update PAC's read-only mirrors of the app repositories
+
+[Container]
+ContainerName=pac-repo-sync
+{% include '_pac.j2' %}
+
+User=2000
+Group=2000
+Volume={{ stack_root }}/pac/mirrors:/var/lib/pac/mirrors:z
+Secret=pac-gitea_reader_credentials,type=mount,target=gitea-reader.credentials,uid=2000,gid=2000,mode=0400
+Exec=python -m pac_tools.repo_sync --apps /etc/pac/apps --credentials /run/secrets/gitea-reader.credentials
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30min

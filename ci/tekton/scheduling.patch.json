@@ -1,0 +1,4 @@
+{"spec": {"template": {"spec": {
+  "priorityClassName": "pac-ci-control",
+  "tolerations": [{"key": "node.kubernetes.io/disk-pressure", "operator": "Exists", "effect": "NoSchedule"}]
+}}}}

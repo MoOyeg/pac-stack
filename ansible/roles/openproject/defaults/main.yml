@@ -1,0 +1,14 @@
+---
+# Default tracker names; pac_tracker (fields/statuses/work_type) overrides them. Keep in step
+# with pac.tracker.DEFAULT_FIELDS.
+tracker_default_fields:
+  item_id: Item ID
+  repository: Repository
+  base_ref: Base ref
+  exit_criteria: Exit criteria
+  readiness: Readiness
+  criteria_status: Criteria status
+  scope: Scope
+  checks: Checks
+  run: Run with agents
+  decision: Owner decision needed

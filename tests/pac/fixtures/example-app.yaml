@@ -1,0 +1,20 @@
+# Test fixture: an app contract.
+version: 1
+repository: example-app
+mirror: /var/lib/pac/mirrors/example-app.git
+remote: http://gitea.example:3000/team/example-app.git
+forge: {api: http://gitea.example:3000/api/v1, owner: team, repo: example-app}
+base_branch: main
+plan_root: docs/plans
+instructions:
+  implementer: [AGENTS.md]
+  reviewer: [REVIEW.md]
+dispositions: [GO, CHANGES_REQUESTED, NO_GO, BLOCKED, ACCEPT_EVIDENCE_ONLY]
+ci: {required_status: pac-ci/example-app, wait_minutes: 60, dashboard: "http://ci.example:9097"}
+publish: {branch_prefix: pac/, pr_title: "{item}: {subject}"}
+agents:
+  implementer: [claude:claude-opus-5-5, claude:claude-fable-5-1, agy:gemini-3.8-flash-medium, agy:gemini-4-argon-medium, agy:claude-sonnet-5-5, codex:gpt-6-luna, codex:gpt-6-astra]
+  reviewer: [codex:gpt-6-luna, codex:gpt-6-astra, claude:claude-opus-5-5, agy:claude-sonnet-5-5]
+  scout: []
+review_rounds: 3
+max_turns: 60

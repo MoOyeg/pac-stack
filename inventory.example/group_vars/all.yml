@@ -1,0 +1,36 @@
+# pac-stack settings. Everything has a default (ansible/roles/common/defaults/main.yml);
+# set what differs. docs/configuration.md describes each setting.
+
+# How people and other hosts reach the stack: links in pull requests, CI and the tracker.
+stack_host: pac.example.internal
+stack_admin_user: pacadmin
+stack_admin_email: you@example.com
+
+# Components (each can point at an existing service instead; see `external` in the docs).
+enable_openbao: true
+enable_temporal: true
+enable_openproject: true
+enable_gitea: true
+enable_tekton: true
+
+# The repositories PAC works on.
+pac_apps:
+  - name: example-app
+    create: true                       # create pac/example-app in Gitea
+    base_branch: main
+    instructions: {implementer: [AGENTS.md], reviewer: [AGENTS.md]}
+
+# Agent CLIs and their pools; one container per pool. Sign each CLI in once after deploying.
+pac_routes:
+  claude/a:
+    cli: claude
+    pools:
+      standard: {models: [claude-opus-5-5, claude-sonnet-5-5], cap: 2}
+  codex/a:
+    cli: codex
+    pools:
+      default: {models: [gpt-6-luna], cap: 2}
+pac_default_agents:
+  implementer: [claude:claude-opus-5-5, codex:gpt-6-luna]
+  reviewer: [codex:gpt-6-luna, claude:claude-opus-5-5]
+  scout: []

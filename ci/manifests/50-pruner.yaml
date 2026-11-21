@@ -1,0 +1,55 @@
+# Retention (ci/scripts/prune.py): keep the newest KEEP_COMPLETED completed
+# PipelineRuns, delete older completed ones (cascading to TaskRuns, pods and
+# workspace PVCs); active and uncertain runs are never touched. Every 10 minutes;
+# Forbid keeps passes from overlapping.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pac-ci-pruner
+  namespace: pac-ci
+  labels: {app.kubernetes.io/name: pac-ci-pruner, app.kubernetes.io/part-of: pac-ci}
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 540
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels: {app.kubernetes.io/name: pac-ci-pruner, app.kubernetes.io/part-of: pac-ci}
+        spec:
+          serviceAccountName: pac-ci-pruner
+          priorityClassName: pac-ci-control
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          tolerations:
+            - {key: node.kubernetes.io/disk-pressure, operator: Exists, effect: NoSchedule}
+          containers:
+            - name: prune
+              image: docker.io/library/python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+              command: ["python3", "-u", "/opt/pac-ci/prune.py", "--apply"]
+              env:
+                - name: KEEP_COMPLETED
+                  valueFrom: {configMapKeyRef: {name: pac-ci-config, key: KEEP_COMPLETED, optional: true}}
+                - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: ["ALL"]}
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {memory: 256Mi}
+              volumeMounts:
+                - {name: scripts, mountPath: /opt/pac-ci, readOnly: true}
+          volumes:
+            - name: scripts
+              configMap: {name: pac-ci-scripts}
