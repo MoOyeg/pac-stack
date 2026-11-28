@@ -3,6 +3,16 @@
 The forge is the artifact store: an attempt is a commit on pac/<item>/<run>, a result is a
 pull request, CI's verdict is a commit status. Credentials come from a git-credential
 file (one URL, user:token@host) readable by the control worker only.
+
+A run's checkout (runs/<run>/repo) is written by agents and by checks, so nothing in it is
+trusted, `.git` included. Its git metadata lives beside it, in runs/<run>/git: owned by the
+control worker, readable by the agent group, writable by no one else. The checkout holds
+only a `.git` file pointing there, for the agents' own read-only git use. The control
+worker never lets git discover a repository from the checkout: every git command on it
+names the metadata directory and the work tree (_checkout_git), after checking that no one
+but this user can replace the metadata or a directory above it (trusted_git_dir), with
+fsmonitor and hooks off, and without looking inside a submodule's work tree (SUBMODULES,
+commit_push): a submodule there is the checkout's, and its own config can run programs.
 """
 
 from __future__ import annotations
@@ -10,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import urllib.error
@@ -17,7 +28,20 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from pac.verify import in_scope
+
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
+GIT_DIR = "git"  # runs/<run>/git, beside the checkout runs/<run>/repo
+# Defence in depth on top of the trusted metadata: nothing a work tree holds (a nested
+# repository, a submodule's own .git) gets to run a program through these. Submodules are
+# compared by the commit their HEAD names ("dirty": read in-process, a submodule update still
+# counts as a change), never by their work tree: that means a git status inside the
+# submodule, under the submodule's own config (a clean filter there runs as this user).
+SUBMODULES = "dirty"
+HARDENED = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
+            "-c", f"diff.ignoreSubmodules={SUBMODULES}", "-c", "status.submoduleSummary=false",
+            "-c", "core.untrackedCache=false", "-c", "protocol.ext.allow=never")
+METADATA_MODE = "0640"  # core.sharedRepository: group-readable, never group-writable
 
 
 class ForgeError(Exception):
@@ -27,8 +51,100 @@ class ForgeError(Exception):
 def _git(*args, cwd=None, env=None, check=True) -> str:
     result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True)
     if check and result.returncode != 0:
-        raise ForgeError(f"git {' '.join(args[:3])}: {result.stderr.strip()[-400:]}")
+        raise ForgeError(f"git {' '.join(str(a) for a in args[:3])}: {result.stderr.strip()[-400:]}")
     return result.stdout
+
+
+def git_dir(dest: Path) -> Path:
+    """The checkout's metadata directory: beside it, never inside it."""
+    return dest.parent / GIT_DIR
+
+
+def _secure_dir(path: Path, owners: set[int]) -> None:
+    """A real directory (not a link), owned by one of `owners`, that no group or other may
+    write: no one else can replace what is in it."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise ForgeError(f"{path} does not exist") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise ForgeError(f"{path} is not a directory (a link or a file was put in its place)")
+    if st.st_uid not in owners:
+        raise ForgeError(f"{path} is owned by uid {st.st_uid}, not by this worker")
+    if st.st_mode & 0o022:
+        raise ForgeError(f"{path} is writable by group or others (mode {oct(st.st_mode & 0o7777)})")
+
+
+def _secure_parents(dest: Path) -> None:
+    """The runs directory and the run's directory: nothing but this worker (or root, for the
+    runs directory) can rename the checkout or the metadata, or put another in their place."""
+    uid = os.geteuid()
+    _secure_dir(dest.parent.parent, {uid, 0})
+    _secure_dir(dest.parent, {uid})
+
+
+def trusted_git_dir(dest: Path) -> Path:
+    """The checkout's metadata directory, once it is known that only this worker can have
+    written it. A checkout made before the metadata moved out (a run in flight across an
+    upgrade) is adopted first (_adopt_legacy)."""
+    _secure_parents(dest)
+    gitdir = git_dir(dest)
+    if not os.path.lexists(gitdir):
+        _adopt_legacy(dest)
+    _secure_dir(gitdir, {os.geteuid()})
+    return gitdir
+
+
+def _git_in(gitdir: Path, dest: Path, *args, env=None) -> str:
+    return _git("--git-dir", str(gitdir), "--work-tree", str(dest), *HARDENED, *args, cwd=dest, env=env)
+
+
+def _checkout_git(dest: Path, *args, env=None) -> str:
+    """git on a run's checkout: its trusted metadata named explicitly, never discovered."""
+    return _git_in(trusted_git_dir(dest), dest, *args, env=env)
+
+
+def _new_metadata(path: Path) -> None:
+    _git("init", "--quiet", "--bare", f"--shared={METADATA_MODE}", str(path))
+    _git("--git-dir", str(path), "config", "core.bare", "false")
+
+
+def _point_at(dest: Path, gitdir: Path) -> None:
+    """The checkout's .git file, for the agents' own (read-only) git commands. Nothing of the
+    control worker's reads it."""
+    (dest / ".git").write_text(f"gitdir: {gitdir}\n")
+
+
+def _adopt_legacy(dest: Path) -> None:
+    """Move a checkout's metadata out of it, without trusting it: the old `.git` (anyone who
+    could write the checkout could have written it) is only read through upload-pack, which
+    git keeps safe to run against an untrusted repository (git(1), SECURITY). New metadata
+    gets that HEAD's commit and branch, an index of HEAD, and nothing of the old config or
+    hooks; the old directory leaves the checkout."""
+    legacy = dest / ".git"
+    if not legacy.is_dir() or legacy.is_symlink():
+        raise ForgeError(f"{dest} has no git metadata (neither {git_dir(dest)} nor .git)")
+    url = f"file://{legacy}"
+    staging = dest.parent / f"{GIT_DIR}.adopting"
+    shutil.rmtree(staging, ignore_errors=True)
+    _new_metadata(staging)
+    heads = _git("--git-dir", str(staging), *HARDENED, "ls-remote", "--symref", url, "HEAD")
+    branch = next((line.split()[1] for line in heads.splitlines() if line.startswith("ref: refs/heads/")), "")
+    _git("--git-dir", str(staging), *HARDENED, "fetch", "--quiet", "--no-tags", "--update-shallow", url, "HEAD")
+    sha = _git("--git-dir", str(staging), "rev-parse", "--verify", "FETCH_HEAD^{commit}").strip()
+    if branch:
+        _git("check-ref-format", branch)
+        _git("--git-dir", str(staging), "update-ref", branch, sha)
+        _git("--git-dir", str(staging), "symbolic-ref", "HEAD", branch)
+    else:
+        _git("--git-dir", str(staging), "update-ref", "--no-deref", "HEAD", sha)
+    _git_in(staging, dest, "read-tree", "HEAD")
+    staging.rename(git_dir(dest))
+    retired = dest.parent / f"{GIT_DIR}.legacy"
+    shutil.rmtree(retired, ignore_errors=True)
+    legacy.rename(retired)
+    _point_at(dest, git_dir(dest))
+    shutil.rmtree(retired, ignore_errors=True)
 
 
 def _credential_args(credentials_file: str) -> list[str]:
@@ -61,39 +177,48 @@ def clone(mirror: str, remote: str, base_commit: str, dest: Path, branch: str,
           credentials_file: str, group: str):
     """A standalone, shallow checkout of base_commit on a new branch, shared with the agent
     group: one commit's objects (fetched with depth 1 from the local mirror, or from the remote
-    if the mirror lacks it), never the mirror's history (a full copy per run fills disks)."""
+    if the mirror lacks it), never the mirror's history (a full copy per run fills disks).
+    The metadata goes beside the checkout (git_dir), group-readable only."""
     if not COMMIT.match(base_commit):
         raise ForgeError("base commit must be 40 hex")
     dest.parent.mkdir(parents=True, exist_ok=True)
     free = free_bytes(dest.parent)
     if free < MIN_FREE_BYTES:
         raise ForgeError(f"only {free / 1024 ** 3:.1f} GiB free under {dest.parent}; need {MIN_FREE_BYTES / 1024 ** 3:.0f}")
-    _git("init", "--quiet", str(dest))
-    _git("config", "core.sharedRepository", "group", cwd=dest)
-    _git("remote", "add", "origin", remote, cwd=dest)
+    _secure_parents(dest)
+    gitdir = git_dir(dest)
+    for old in (dest, gitdir):
+        remove_checkout(old)
+    _new_metadata(gitdir)
+    dest.mkdir()
+    _git_in(gitdir, dest, "remote", "add", "origin", remote)
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    local = subprocess.run(
-        ["git", "-c", "uploadpack.allowReachableSHA1InWant=true", "-c", "uploadpack.allowAnySHA1InWant=true",
-         "fetch", "--quiet", "--depth", "1", f"file://{mirror}", base_commit],
-        cwd=dest, env=env, capture_output=True, text=True)
-    if local.returncode != 0:
-        _git(*_credential_args(credentials_file), "fetch", "--quiet", "--depth", "1", "origin", base_commit,
-             cwd=dest, env=env)
-    _git("checkout", "--quiet", "-b", branch, base_commit, cwd=dest)
+    try:
+        _git_in(gitdir, dest, "-c", "uploadpack.allowReachableSHA1InWant=true", "-c", "uploadpack.allowAnySHA1InWant=true",
+                "fetch", "--quiet", "--depth", "1", f"file://{mirror}", base_commit, env=env)
+    except ForgeError:
+        _git_in(gitdir, dest, *_credential_args(credentials_file), "fetch", "--quiet", "--depth", "1", "origin",
+                base_commit, env=env)
+    _git_in(gitdir, dest, "checkout", "--quiet", "-b", branch, base_commit)
+    _point_at(dest, gitdir)
     share_with_group(dest, group)
 
 
 def remove_checkout(dest: Path):
-    """Drop a run's repository checkout (prompts, outputs and logs stay)."""
-    import shutil
-
-    if dest.exists():
+    """Drop a run's checkout or its metadata (prompts, outputs and logs stay). A link in its
+    place is removed, never followed."""
+    if dest.is_symlink() or dest.is_file():
+        dest.unlink()
+    elif dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
 
 
 def changed_paths(dest: Path) -> list[str]:
-    """Every path that differs from HEAD, untracked included (git status, porcelain v1)."""
-    out = _git("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", cwd=dest)
+    """Every path that differs from HEAD, untracked included (git status, porcelain v1). A
+    submodule counts when its HEAD names another commit; what is uncommitted inside it is not
+    looked at (SUBMODULES), and could not be committed here anyway."""
+    out = _checkout_git(dest, "--no-optional-locks", "status", "--porcelain", "-z", "--no-renames",
+                        "--untracked-files=all", f"--ignore-submodules={SUBMODULES}")
     paths = []
     for entry in out.split("\0"):
         if entry:
@@ -101,22 +226,89 @@ def changed_paths(dest: Path) -> list[str]:
     return sorted(set(paths))
 
 
+def _gitlinks(dest: Path) -> list[str]:
+    """The submodules the trusted index records (mode 160000)."""
+    out = _checkout_git(dest, "ls-files", "--stage", "-z")
+    return [entry.split("\t", 1)[1] for entry in out.split("\0") if entry.startswith("160000 ")]
+
+
+# How submodule_head starts upload-pack. git starts it for a local URL without this
+# process's -c settings, so its own command line carries the one it needs: a submodule's
+# repository is the agent's (another user), which git otherwise refuses as of dubious
+# ownership. upload-pack is the one git command kept safe to run against an untrusted
+# repository (git(1) SECURITY), and it is the only one this exception is given to.
+UPLOAD_PACK_ANY_OWNER = "git -c 'safe.directory=*' upload-pack"
+
+
+def submodule_head(dest: Path, path: str) -> str | None:
+    """The commit a submodule's own HEAD names, read through upload-pack. None only for a
+    submodule never initialized: an empty directory, as checking out the superproject leaves
+    it. Everything else that doesn't give a commit raises ForgeError, so an update is never
+    dropped without a word: a link or a file in its place, files but no repository, a
+    repository this worker can't read, a HEAD that names no commit."""
+    sub = dest / path
+    if sub.is_symlink() or not sub.is_dir():
+        raise ForgeError(f"submodule {path}: not a directory (a link or a file is in its place)")
+    if not os.path.lexists(sub / ".git"):
+        if any(sub.iterdir()):
+            raise ForgeError(f"submodule {path}: files but no repository; its commit can't be recorded")
+        return None
+    gitdir = trusted_git_dir(dest)
+    try:
+        out = _git("--git-dir", str(gitdir), *HARDENED, "ls-remote", f"--upload-pack={UPLOAD_PACK_ANY_OWNER}",
+                   f"file://{sub}", "HEAD", cwd=gitdir)
+    except ForgeError as exc:
+        raise ForgeError(f"submodule {path}: can't read the commit its HEAD names: {exc}") from None
+    sha = out.split()[0] if out.split() else ""
+    if not COMMIT.match(sha):
+        raise ForgeError(f"submodule {path}: its HEAD names no commit")
+    return sha
+
+
+def _stage_submodules(dest: Path, gitlinks: list[str]) -> None:
+    """Record each submodule at the commit its HEAD names, or its removal when it is gone."""
+    recorded = {}
+    for entry in _checkout_git(dest, "ls-files", "--stage", "-z", "--", *gitlinks).split("\0") if gitlinks else []:
+        if entry.startswith("160000 "):
+            meta, path = entry.split("\t", 1)
+            recorded[path] = meta.split()[1]
+    for path in gitlinks:
+        if not os.path.lexists(dest / path):
+            _checkout_git(dest, "update-index", "--force-remove", "--", path)
+            continue
+        sha = submodule_head(dest, path)
+        if sha and sha != recorded.get(path):
+            _checkout_git(dest, "update-index", "--cacheinfo", f"160000,{sha},{path}")
+
+
 def commit_push(dest: Path, paths: list[str], message: str, branch: str, remote: str,
                 credentials_file: str, author: str) -> str:
     """Stage exactly `paths`, commit as `author`, push the branch (fast-forward only).
-    Returns the commit id, or the current HEAD when there was nothing to commit."""
-    present = [p for p in paths if (dest / p.rstrip("/")).exists()]
+    Returns the commit id, or the current HEAD when there was nothing to commit.
+
+    Submodules never reach `git add`, which looks inside a submodule's work tree (a git
+    status there, under the submodule's own config: a clean filter in it would run as this
+    user). Each submodule in Scope is staged by plumbing instead (_stage_submodules). Whether
+    there is something to commit is decided on the trusted index alone: its tree against
+    HEAD's, so a commit that only moves a submodule is made like any other. The commit is
+    plumbing too (commit-tree, update-ref): no hooks, no status of the work tree."""
+    gitlinks = _gitlinks(dest)
+    present = [p for p in paths if (dest / p.rstrip("/")).exists()
+               and not any(p.rstrip("/") == g or p.startswith(g + "/") for g in gitlinks)]
     if present:
-        _git("add", "-A", "--", *present, cwd=dest)
-    staged = _git("diff", "--cached", "--name-only", cwd=dest).strip()
-    if staged:
+        _checkout_git(dest, "add", "-A", "--", *present, *(f":(exclude,top,literal){g}" for g in gitlinks))
+    _stage_submodules(dest, [g for g in gitlinks if in_scope(g, paths)])
+    head = _checkout_git(dest, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    tree = _checkout_git(dest, "write-tree").strip()
+    if tree != _checkout_git(dest, "rev-parse", "--verify", "HEAD^{tree}").strip():
         name, _, email = author.partition(" <")
         env = {**os.environ, "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email.rstrip(">"),
                "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email.rstrip(">")}
-        _git("commit", "--quiet", "-m", message, cwd=dest, env=env)
-    sha = _git("rev-parse", "HEAD", cwd=dest).strip()
-    _git(*_credential_args(credentials_file), "push", "--quiet", remote, f"HEAD:refs/heads/{branch}",
-         cwd=dest, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        commit = _checkout_git(dest, "commit-tree", tree, "-p", head, "-m", message, env=env).strip()
+        _checkout_git(dest, "update-ref", "-m", "pac: commit", "HEAD", commit, head)
+    sha = _checkout_git(dest, "rev-parse", "HEAD").strip()
+    _checkout_git(dest, *_credential_args(credentials_file), "push", "--quiet", "--no-verify", remote,
+                  f"HEAD:refs/heads/{branch}", env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     return sha
 
 

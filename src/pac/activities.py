@@ -1,6 +1,7 @@
-"""Activities. Control activities (tracker, git, forge, verify) run on the control queue as
+"""Activities. Control activities (tracker, git, forge, scope) run on the control queue as
 the user that holds the credentials. run_agent runs on a pool's queue as the agent user,
-which holds nothing but the CLI logins.
+which holds nothing but the CLI logins. run_checks runs on the sandbox queue: a worker
+without credentials that puts each check in a container of its own (pac.sandbox).
 
 Module state (CONFIG) is set by the worker at start from the routes file and the app
 contracts; activities are otherwise stateless.
@@ -13,6 +14,7 @@ import contextvars
 import json
 import os
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -25,7 +27,7 @@ from temporalio.exceptions import ApplicationError
 from pac import agent as pac_agent, ci_feedback, closing
 from pac import summary
 from pac import forge as pac_forge
-from pac import prompts, runs, verify
+from pac import prompts, runs, sandbox, verify
 from pac import router as pac_router
 from pac.config import CONTROL_QUEUE, App, Routes
 from pac.tracker import (
@@ -88,6 +90,53 @@ def app_of(name: str) -> App:
 def run_dir(run_id: str) -> Path:
     """The run's directory under runs_dir."""
     return Path(CONFIG.routes.runs_dir) / run_id
+
+
+# A run's subdirectories (beside repo/ and git/, which pac.forge.clone makes). The agents
+# write in logs/, tmp/ and the checkout; the rest of a run's directory (the checkout's git
+# metadata, the workflow marker, prompts, outputs) is the control worker's alone.
+RUN_SUBDIRS = ("prompts", "out", "logs", "tmp")
+
+
+def secure_runs_dir(runs_dir: str) -> None:
+    """At the control worker's start: the runs directory is this worker's and not the agents'
+    (with write access there an agent could rename a run's checkout or its git metadata and
+    put its own in their place). Deployments before the git metadata moved out had it
+    group-writable."""
+    path = Path(runs_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    st = os.lstat(path)
+    if st.st_uid == os.geteuid() and st.st_mode & 0o022:
+        os.chmod(path, (st.st_mode & 0o7777) & ~0o022)
+
+
+def secure_run_dir(base: Path) -> None:
+    """A run's directory: readable by the agent group, writable by this worker only, with the
+    subdirectories the agents do write (logs, tmp; the checkout is the clone's). Idempotent:
+    a run directory made before this (group-writable, possibly with a link an agent put in
+    place of a subdirectory) is brought into line, first by closing the directory itself."""
+    st = os.lstat(base)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise RuntimeError(f"run directory {base} is not this worker's own directory")
+    os.chmod(base, 0o2755)
+    for sub in RUN_SUBDIRS:
+        path = base / sub
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            path.unlink()
+        path.mkdir(exist_ok=True)
+        if os.lstat(path).st_uid == os.geteuid():
+            os.chmod(path, 0o2775)
+
+
+def checkout_of(args: dict) -> Path:
+    """args["workdir"], once it is known to be a run's checkout (runs/<run>/repo) in a run
+    directory only this worker can write."""
+    workdir = Path(args["workdir"])
+    runs = Path(CONFIG.routes.runs_dir)
+    if workdir.name != "repo" or workdir.parent.parent != runs or ".." in workdir.parts:
+        raise ValueError(f"{workdir} is not a run's checkout under {runs}")
+    secure_run_dir(workdir.parent)
+    return workdir
 
 
 def claim_run_dir(base: Path, workflow_id: str) -> None:
@@ -243,8 +292,25 @@ def tracker_attach(args: dict) -> None:
     path = Path(args["path"])
     if not path.is_file() and args.get("run_id"):  # the workflow's guess of runs_dir may be stale
         path = run_dir(args["run_id"]) / "logs" / path.name
-    if path.is_file():
-        tracker().attach(args["wp_id"], args["filename"], path.read_bytes()[: 4 * 1024 * 1024])
+    data = read_agent_file(path, 4 * 1024 * 1024)
+    if data is not None:
+        tracker().attach(args["wp_id"], args["filename"], data)
+
+
+def read_agent_file(path: Path, limit: int) -> bytes | None:
+    """A file an agent wrote (a transcript in logs/), read without following a link: an agent
+    could otherwise point it at a file only this worker can read (the publisher's credentials)
+    and have it attached to the item. None when it is not a regular file."""
+    if path.parent.is_symlink():
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return None
+        return f.read(limit)
 
 
 @activity.defn
@@ -263,15 +329,10 @@ def prepare(args: dict) -> Prepared:
     base = run_dir(args["run_id"])
     workdir = base / "repo"
     claim_run_dir(base, args.get("workflow_id", ""))
-    for sub in ("prompts", "out", "logs"):
-        (base / sub).mkdir(parents=True, exist_ok=True)
-    if workdir.exists():
-        shutil.rmtree(workdir)
+    secure_run_dir(base)
+    # The checkout and, beside it, its git metadata (pac.forge): both replaced on a retry.
     pac_forge.clone(app.mirror, app.remote, item["base_commit"], workdir, args["branch"],
                     CONFIG.publisher_credentials, CONFIG.group)
-    os.chmod(base, 0o2775)
-    for sub in ("prompts", "out", "logs"):
-        os.chmod(base / sub, 0o2775)
     subprocess.run(["chgrp", "-R", CONFIG.group, str(base)], check=False)
     # The repository's own pac.yaml, when it has one, overrides the host's app-level settings.
     contract = workdir / "pac.yaml"
@@ -312,26 +373,66 @@ def write_prompt(args: dict) -> str:
         checks_run=args.get("checks_run", ""), context_map=args.get("context_map", ""),
         scout_tool_calls=app.scout_tool_calls, branch=prepared.get("branch", ""),
     )
-    path = run_dir(args["run_id"]) / "prompts" / f"{args['stage']}.md"
+    base = run_dir(args["run_id"])
+    secure_run_dir(base)
+    path = base / "prompts" / f"{args['stage']}.md"
     path.write_text(text)
     os.chmod(path, 0o664)
     return str(path)
 
 
 @activity.defn
+def verify_scope(args: dict) -> verify.VerifyResult:
+    """What changed in the working tree, and what of it is outside Scope. Before the checks
+    (they don't run on a change outside Scope) and after them (a check may change files too).
+    args: workdir, scope."""
+    changed = pac_forge.changed_paths(checkout_of(args))
+    return verify.VerifyResult(changed=changed, violations=verify.scope_violations(changed, args["scope"]))
+
+
+@activity.defn
 def run_verify(args: dict) -> verify.VerifyResult:
-    """Scope and checks over the working tree. args: workdir, scope, checks."""
-    changed = pac_forge.changed_paths(Path(args["workdir"]))
+    """Scope and checks in this worker: for runs that reached this activity before the
+    sandbox existed (workflow patch isolated-verify). New runs use verify_scope and
+    run_checks. The checks see none of this worker's environment. args: workdir, scope, checks."""
+    changed = pac_forge.changed_paths(checkout_of(args))
     violations = verify.scope_violations(changed, args["scope"])
-    results = verify.run_checks(args["workdir"], args["checks"], env={**os.environ, "LANG": "C.UTF-8"})
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "LANG": "C.UTF-8",
+           "HOME": os.environ.get("HOME", "/tmp")}
+    results = verify.run_checks(args["workdir"], args["checks"], env=env)
     return verify.VerifyResult(changed=changed, violations=violations, checks=results)
+
+
+# ---- the sandbox worker ------------------------------------------------------------------------
+SANDBOX: sandbox.Sandbox | None = None
+
+
+def configure_sandbox(sb: sandbox.Sandbox) -> None:
+    global SANDBOX
+    SANDBOX = sb
+
+
+@activity.defn
+def run_checks(args: dict) -> list[verify.CheckResult]:
+    """An item's Checks, each in its own container holding only the run's checkout
+    (pac.sandbox). Heartbeats while a check runs; cancellation removes the container.
+    args: run_id, stage, workdir, checks, timeout (seconds per check)."""
+    if SANDBOX is None:
+        raise RuntimeError("run_checks needs the sandbox worker (python -m pac.worker sandbox)")
+
+    def heartbeat(elapsed: float) -> None:
+        # For a synchronous activity, cancellation arrives here: heartbeat raises CancelledError.
+        activity.heartbeat({"elapsed": int(elapsed), "stage": args["stage"]})
+
+    return SANDBOX.run_checks(args["run_id"], args["stage"], args["workdir"], args["checks"],
+                              int(args["timeout"]), heartbeat=heartbeat)
 
 
 @activity.defn
 def commit_push(args: dict) -> str:
     """Commit the scoped changes and push the branch. args: workdir, scope, message, branch, repository."""
     app = app_of(args["repository"])
-    return pac_forge.commit_push(Path(args["workdir"]), args["scope"], args["message"], args["branch"],
+    return pac_forge.commit_push(checkout_of(args), args["scope"], args["message"], args["branch"],
                                  app.remote, CONFIG.publisher_credentials, CONFIG.git_author)
 
 
@@ -923,14 +1024,16 @@ def cleanup_checkout(args: dict) -> None:
     """End of run: the checkout and the attempts' scratch are disposable (the branch is on the
     forge); prompts, outputs and logs stay. Only this run's own directory is touched."""
     base = run_dir(args["run_id"])
-    pac_forge.remove_checkout(base / "repo")
-    pac_forge.remove_checkout(base / "tmp")
+    for name in ("repo", pac_forge.GIT_DIR, "tmp"):
+        pac_forge.remove_checkout(base / name)
 
 
 @activity.defn
 def save_output(args: dict) -> str:
     """Keep a stage's reply under the run's out/ directory. Returns the path."""
-    path = run_dir(args["run_id"]) / "out" / f"{args['stage']}.md"
+    base = run_dir(args["run_id"])
+    secure_run_dir(base)
+    path = base / "out" / f"{args['stage']}.md"
     path.write_text(args["text"] or "")
     return str(path)
 
@@ -996,7 +1099,8 @@ async def run_agent(params: AgentParams) -> AgentResult:
 
 CONTROL_ACTIVITIES = [
     tracker_read, tracker_claim, tracker_comment, tracker_criteria, tracker_decide, tracker_resume, tracker_finish,
-    tracker_attach, tracker_rulings, prepare, write_prompt, run_verify, commit_push, publish,
+    tracker_attach, tracker_rulings, prepare, write_prompt, verify_scope, run_verify, commit_push, publish,
     ci_status, submission_register, ci_reconcile, assess_review, save_output, router_pick, router_wait, router_gate, route_audit_append, router_report, intake_scan, close_merged, cleanup_checkout,
 ]
 AGENT_ACTIVITIES = [run_agent]
+SANDBOX_ACTIVITIES = [run_checks]

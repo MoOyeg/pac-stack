@@ -2,7 +2,8 @@
 # Build context: the repository root (podman build -f images/pac/Containerfile .).
 FROM registry.fedoraproject.org/fedora:44@sha256:4f9a6c2f1eef83984ab0a2365fa99b3c080b0b028a02884c42f74ef8cb39e2fc
 
-RUN dnf -y install --setopt=install_weak_deps=False python3 git-core ca-certificates procps-ng findutils \
+# podman-remote: the sandbox worker starts the check containers through the host's Podman socket.
+RUN dnf -y install --setopt=install_weak_deps=False python3 git-core ca-certificates procps-ng findutils podman-remote \
     && dnf clean all && rm -rf /var/cache/dnf
 COPY requirements.txt /opt/pac/requirements.txt
 RUN python3 -m venv /opt/pac/venv \

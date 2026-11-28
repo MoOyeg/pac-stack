@@ -18,7 +18,7 @@ Podman:
 | **Gitea** | git hosting, pull requests, commit statuses, branch protection | can point at an existing one |
 | **Tekton** (in k3s) | tests each pull request and keeps the evidence | any CI that posts a commit status |
 | **OpenBao** | the secret store | without it, secrets are root-only files |
-| **PAC** | control worker, one agent worker per model pool, the Routes panel | no |
+| **PAC** | control worker, one agent worker per model pool, the check sandbox worker, the Routes panel | no |
 
 Everything runs as Podman containers under systemd (Quadlet) and listens on the network.
 The deployer is Ansible in a container, so the machine you deploy from needs only Podman
@@ -58,6 +58,8 @@ item and tick it. [docs/quickstart.md](docs/quickstart.md) walks through it.
 - [The tracker](docs/tracker.md): fields, statuses, writing a good item
 - [Operations](docs/operations.md): pruning, backups, upgrades, secrets, troubleshooting
 - [CI](ci/README.md): the Tekton pipeline and the `ci:` section of an app's `pac.yaml`
+- [Improvements plan](docs/improvements.md): execution isolation, repository management, and PR repair
+- [Claude implementation prompt](docs/claude-improvements-prompt.md): handoff for building the improvements
 
 ## Layout
 

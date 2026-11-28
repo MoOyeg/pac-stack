@@ -43,7 +43,9 @@
     mode: "{{ item.mode }}"
   loop:
     - {path: "{{ stack_root }}/pac", owner: root, group: root, mode: "0755"}
-    - {path: "{{ stack_root }}/pac/runs", owner: "2000", group: "2000", mode: "2775"}
+    # The control worker's alone: agents write inside a run (its checkout, logs, tmp), never here,
+    # where they could swap a checkout or its git metadata (pac.forge, pac.sandbox).
+    - {path: "{{ stack_root }}/pac/runs", owner: "2000", group: "2000", mode: "2755"}
     - {path: "{{ stack_root }}/pac/tmp", owner: "2000", group: "2000", mode: "2775"}
     - {path: "{{ stack_root }}/pac/state", owner: "2000", group: "2000", mode: "2750"}
     - {path: "{{ stack_root }}/pac/mirrors", owner: "2000", group: "2000", mode: "0750"}
@@ -126,8 +128,9 @@
 - name: Validate the configuration with PAC itself
   ansible.builtin.command: >-
     podman run --rm -v {{ stack_etc }}/pac:/etc/pac:ro,z {{ images.pac }}
-    python -c "from pac.config import load_routes, load_apps; r = load_routes('/etc/pac/routes.yaml');
-    a = load_apps('/etc/pac/apps'); print(len(r.pools), 'pools,', len(a), 'apps')"
+    python -c "from pac.config import load_routes, load_apps; from pac.sandbox import Sandbox;
+    r = load_routes('/etc/pac/routes.yaml'); a = load_apps('/etc/pac/apps'); s = Sandbox.from_routes(r);
+    print(len(r.pools), 'pools,', len(a), 'apps, sandbox network', s.network)"
   changed_when: false
 
 # ---- Control API users -------------------------------------------------------------------
@@ -177,12 +180,30 @@
       MemoryMax={{ pac_agents_memory_max }}
       TasksMax={{ pac_agents_tasks_max }}
 
-- name: Control worker, control API and mirror sync
+# ---- The check sandbox ---------------------------------------------------------------------
+- name: Podman's API socket (the sandbox worker starts the check containers through it)
+  ansible.builtin.systemd_service:
+    name: podman.socket
+    enabled: true
+    state: started
+
+- name: The sandbox network (isolate=strict, so nothing else of the stack is reachable from it)
+  ansible.builtin.copy:
+    dest: /etc/containers/systemd/pac-sandbox.network
+    mode: "0644"
+    content: |
+      # Managed by pac-stack. Used by the check containers when pac_sandbox_network is isolated.
+      [Network]
+      NetworkName=pac-sandbox
+      Options=isolate=strict
+  register: pac_sandbox_network_unit
+
+- name: Control worker, control API, mirror sync and the sandbox worker
   ansible.builtin.template:
     src: "{{ item }}.container.j2"
     dest: "/etc/containers/systemd/{{ item }}.container"
     mode: "0644"
-  loop: [pac-control-worker, pac-control-api, pac-repo-sync]
+  loop: [pac-control-worker, pac-control-api, pac-repo-sync, pac-sandbox]
   register: pac_units
 
 - name: Agent workers, one per pool
@@ -240,11 +261,16 @@
     enabled: true
     state: started
 
-- name: Start the control worker and the control API
+- name: Start the sandbox network
+  ansible.builtin.systemd_service:
+    name: pac-sandbox-network.service
+    state: "{{ 'restarted' if pac_sandbox_network_unit.changed else 'started' }}"
+
+- name: Start the control worker, the control API and the sandbox worker
   ansible.builtin.systemd_service:
     name: "{{ item }}.service"
     state: "{{ 'restarted' if (pac_units.changed or pac_built.changed or pac_routes_file.changed or pac_app_files.changed or pac_creds.changed or pac_auth_file.changed) else 'started' }}"
-  loop: [pac-control-worker, pac-control-api]
+  loop: [pac-control-worker, pac-control-api, pac-sandbox]
 
 - name: Start the agent workers
   ansible.builtin.systemd_service:

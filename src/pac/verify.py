@@ -33,6 +33,7 @@ class VerifyResult:
     changed: list[str] = field(default_factory=list)
     violations: list[str] = field(default_factory=list)
     checks: list[CheckResult] = field(default_factory=list)
+    note: str = ""  # why the checks did not run, or what they did to the scope
 
     @property
     def ok(self) -> bool:
@@ -42,6 +43,8 @@ class VerifyResult:
         lines = [f"changed: {len(self.changed)} path(s)"]
         if self.violations:
             lines.append("outside scope: " + ", ".join(self.violations[:20]))
+        if self.note:
+            lines.append(self.note)
         for c in self.checks:
             lines.append(f"$ {' '.join(c.command)}\nexit {c.returncode}" + (f"\n{c.output}" if c.output else ""))
         return "\n".join(lines)
@@ -54,6 +57,8 @@ CHECK_UMASK = "022"
 
 
 def run_checks(workdir: str, checks, env: dict | None = None, timeout: int = 1800) -> list[CheckResult]:
+    """In-process checks. Runs that started before the sandbox (activities.run_verify) still
+    use this; new runs run their checks in pac.sandbox, in a container of their own."""
     results = []
     for command in checks:
         wrapped = ["sh", "-c", f'umask {CHECK_UMASK}; exec "$@"', "sh", *command]

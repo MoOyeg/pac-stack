@@ -35,7 +35,7 @@ def build_run_params(routes: Routes, app: App, wp_id: int, *, by_hand: bool, sta
         reviewer_routes=candidates(routes, orders["reviewer"]),
         scout_routes=candidates(routes, orders["scout"]),
         review_rounds=app.review_rounds, max_turns=app.max_turns, agent_timeout=routes.agent_timeout,
-        reviewer_timeout=routes.reviewer_timeout,
+        reviewer_timeout=routes.reviewer_timeout, check_timeout=routes.check_timeout,
         environment={**routes.environment, "PAC_RUNS_DIR": routes.runs_dir},
         ci_wait_minutes=app.ci_wait_minutes, branch_prefix=app.branch_prefix, pr_title=app.pr_title,
         search_attributes=routes.search_attributes, ui_url=os.environ.get("PAC_TEMPORAL_UI", ""),

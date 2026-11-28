@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 
 CONTROL_QUEUE = "pac-control"
+SANDBOX_QUEUE = "pac-sandbox"  # run_checks: the sandbox worker (pac.sandbox)
 ROUTE = re.compile(r"^[a-z0-9-]+/[a-z0-9-]+/[a-z0-9-]+$")
 MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 
@@ -60,6 +61,10 @@ class Routes:
     # {name: name}, work_type: name} (pac.tracker.DEFAULT_FIELDS / DEFAULT_STATUSES).
     tracker: dict = field(default_factory=dict)
     git_author: str = "pac <pac@localhost>"
+    # An item's Checks: seconds each may take, and how the sandbox worker runs them
+    # (pac.sandbox.Sandbox.from_routes reads the section; the other workers ignore it).
+    check_timeout: int = 1800
+    sandbox: dict = field(default_factory=dict)
 
     def pool_for(self, cli: str, model: str, exclude_logins=()) -> list[Pool]:
         """Pools (in file order) that serve this cli and model, skipping excluded logins (cli/account)."""
@@ -122,6 +127,8 @@ def load_routes(path) -> Routes:
         free_floor_gb=int(data.get("free_floor_gb", 15)),
         tracker=_tracker_names(data.get("tracker") or {}),
         git_author=_git_author(str((data.get("git") or {}).get("author", "pac <pac@localhost>"))),
+        check_timeout=int(data.get("check_timeout", 1800)),
+        sandbox=dict(data.get("sandbox") or {}),
     )
 
 

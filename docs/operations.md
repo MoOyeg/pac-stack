@@ -8,6 +8,7 @@
 | `/etc/pac-stack/` | configuration: `pac/routes.yaml`, `pac/apps/`, the control API's auth file, the secret store |
 | `/var/lib/pac-stack/` | data: databases, Gitea, OpenBao, k3s, PAC's runs, state, mirrors and agent logins |
 | `/usr/local/bin/pac-stack` | the operator command (`status`, `login`, `logs`, `pac`, `secret`, `ci`) |
+| `/run/podman/podman.sock` | Podman's API socket (`podman.socket`), mounted into `pac-sandbox` only: it starts the check containers through it |
 
 Edit settings in the inventory and re-run the deployer rather than editing these files: the
 next deploy overwrites them.
@@ -23,6 +24,7 @@ Everything that grows is pruned on a schedule:
 | Closed PAC workflows | `pac-temporal-prune.timer` | :05 and :35 | deletes closed `pac/` and `pac-` workflows that Temporal's own retention (`temporal_retention`, 30 days) missed, after one more day of grace; at most 100 per pass |
 | Merged branches | `pac-branch-cleanup.timer` | daily 02:30 | deletes prefixed branches (`pac/…`) with no open pull request whose pull request merged at their head, or that are contained in the base branch and older than 3 days; never protected, default or plain-named branches |
 | Run checkouts | the run itself | at the end of each run | removed, except for a run that waits for a decision |
+| Check containers | `pac-sandbox` | when the check ends | `podman run --rm`; a timeout or a cancellation removes the container; the worker removes any left behind (label `pac.sandbox=1`) when it starts |
 | Dangling images | `pac-image-prune.timer` | weekly | `podman image prune`: old builds of the pac images |
 
 The CI keeps the evidence PAC needs as a TaskRun result, which survives pruning of pods and
@@ -63,7 +65,11 @@ safe and separate.
 
 - **PAC.** Pull this repository and run `./deploy.sh --tags pac`. The images are rebuilt
   from the checkout and the workers restart. Runs in progress continue: their state is in
-  Temporal.
+  Temporal. A run that was already at verify before an upgrade finishes that verify the
+  old way (the workflow is patched, `isolated-verify`); every later verify of every run uses
+  the sandbox. A run's checkout made before the git metadata moved out of it is moved the
+  first time the control worker uses it; the control worker closes the runs directory to
+  group writes when it starts.
 - **Agent CLIs.** `./deploy.sh --tags pac -e pac_cli_refresh=true`.
 - **Pinned services** (Temporal, OpenProject, Gitea, OpenBao, k3s, Tekton). Change the image
   or release in `images` / `tekton_*`, back up, and deploy. Gitea and OpenProject migrate
@@ -86,6 +92,12 @@ echo -n 'new value' | sudo pac-stack secret put NAME    # then re-run the deploy
 | A run is stuck | its page in the Temporal UI (linked from the item's first comment); `sudo pac-stack pac status pac/<app>/<item>` |
 | All routes cooling | the Routes panel, or `sudo pac-stack pac router health` |
 | An agent never starts | `sudo pac-stack logs pac-agent-<cli>-<account>-<pool>`; is the CLI signed in? (`sudo pac-stack login <cli>`) |
+| Verify fails after 10 minutes without running a check | the sandbox worker is down: `sudo pac-stack logs pac-sandbox`, `systemctl status podman.socket`; the run's error names the `run_checks` activity |
+| A check fails with "the sandbox could not start" | `sudo pac-stack logs pac-sandbox` has Podman's message; is the image `pac_sandbox_image` built? does the `pac-sandbox` network exist (`podman network ls`)? |
+| A check that downloads dependencies fails | the sandbox has no network by default: `pac_sandbox_network: isolated`, or vendor the dependencies ([configuration.md](configuration.md#the-check-sandbox)) |
+| Leftover `pac-sandbox-*` containers | `sudo podman ps -a --filter label=pac.sandbox=1`; restarting `pac-sandbox` removes them. If Podman can't, the worker does not start and its log names them: `sudo podman rm -f <id>` |
+| Verify fails with "the sandbox container … was not removed" or "may still be running" | Podman could not remove a check's container; `sudo podman ps -a --filter label=pac.sandbox=1` and `sudo podman rm -f` it. The run's result does not count that check |
+| Verify fails with "… not mounted" or a run fails with "writable by group or others" | a run's directory, or the runs directory, is not as the control worker leaves it (a link in place of the checkout, or group write on `runs/` or `runs/<run>/`). Nothing was mounted or run. Re-run the deploy (it sets `runs/` to 2755) and look at who changed it |
 | No CI status on a PR | `sudo pac-stack ci logs deploy/pac-ci-poller`; is the repository in `pac_apps`? |
 | Rerun CI | add the label `pac-ci/rerun` to the pull request |
 | A service is down | `sudo pac-stack status`, then `sudo pac-stack logs <unit>` |

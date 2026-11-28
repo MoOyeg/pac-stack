@@ -129,10 +129,43 @@ resume one.
 | `pac_agent_tmp_size` | `2G` | each agent container's private `/tmp` |
 | `pac_attempt_scratch_gb` | 20 | an attempt's checkout and scratch space, past which it is stopped |
 | `pac_free_floor_gb` | 15 | free disk the attempts must leave |
+| `pac_sandbox_network` | `none` | the check containers' network: `none`, or `isolated` (below) |
+| `pac_sandbox_image` | `images.pac_agent` | the image the checks run in (it has the build toolchain) |
+| `pac_sandbox_memory` / `pac_sandbox_pids` | `4G` / 1024 | limits of each check's container |
+| `pac_sandbox_concurrency` | 4 | checks running at once, across all runs |
+| `pac_check_timeout` | 1800 | seconds each check may take |
 | `pac_intake_minutes` | 5 | how often Intake looks for ticked items (0 turns it off) |
 | `pac_mirror_sync_minutes` | 10 | how often the read-only mirrors are fetched |
 | `pac_git_author` | `pac <pac@stack_host>` | author of PAC's commits |
 | `pac_control_users` | `[{actor: owner, role: owner}]` | Routes panel users (roles `reader`, `operator`, `owner`) |
+
+## The check sandbox
+
+An item's Checks are commands from the repository and the work item, so PAC runs each one in
+a disposable container of its own, started by the `pac-sandbox` worker ([architecture.md](architecture.md#containers-and-users)).
+The container has the run's checkout, a read-only root filesystem, a `/tmp` of
+`pac_agent_tmp_size`, no capabilities, the memory and pids limits above, and this
+environment: `LANG`, `HOME=/tmp/home`, `TMPDIR=/tmp`, `PAC_SANDBOX=1` and the image's `PATH`.
+Nothing of the control worker's reaches it.
+
+`pac_sandbox_network` decides what a check can reach:
+
+| Value | A check reaches | Use when |
+|---|---|---|
+| `none` (default) | nothing: the container has no network interface but loopback | the checks run on what the checkout has (vendored or image-provided dependencies) |
+| `isolated` | the internet, through the `pac-sandbox` Podman network (`isolate=strict`): no container of the stack, and no other Podman network | a check installs dependencies (`pip install`, `npm ci`) |
+
+With `isolated`, one exception remains and is the host's to close: a port the host publishes
+on all addresses (`bind.<service>: 0.0.0.0`, the default for OpenProject, Gitea and the
+Tekton Dashboard) is reachable from the network's gateway address, as from any client on the
+network. Temporal is bound to `127.0.0.1` by default and is not. To close the exception,
+bind those services to `127.0.0.1` behind a proxy, or add a firewall rule for the
+`pac-sandbox` network's subnet. Secrets and the control plane are never on that path:
+Gitea's API still needs a token, and the sandbox has none.
+
+Checks that need credentials (a private package index) get them through the image or through
+`sandbox.environment` in `routes.yaml` (deployer-rendered; not from the repository), never from
+PAC's own.
 
 ## Tracker names
 

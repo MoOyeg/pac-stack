@@ -17,8 +17,8 @@ from temporalio.common import RetryPolicy, SearchAttributeKey
 from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
 
 with workflow.unsafe.imports_passed_through():
-    from pac import activities, summary
-    from pac.config import CONTROL_QUEUE, pool_queue
+    from pac import activities, summary, verify
+    from pac.config import CONTROL_QUEUE, SANDBOX_QUEUE, pool_queue
 
 ONCE = RetryPolicy(maximum_attempts=1)
 CONTROL = dict(task_queue=CONTROL_QUEUE, start_to_close_timeout=timedelta(minutes=15), retry_policy=ONCE)
@@ -90,6 +90,7 @@ class RunParams:
     max_turns: int = 60
     agent_timeout: int = 7200
     reviewer_timeout: int = 3600
+    check_timeout: int = 1800  # seconds per check, in the sandbox
     environment: dict[str, str] = field(default_factory=dict)
     ci_wait_minutes: int = 60
     decision_timeout_days: int = 7
@@ -461,6 +462,30 @@ class WorkItemRun:
         text = (note or fn.__name__.replace("_", " ")) if self.ui else None
         return await workflow.execute_activity(fn, args, summary=text, **CONTROL)
 
+    async def _verify(self, stage: str) -> verify.VerifyResult:
+        """Scope, then the checks, then scope again. The checks run on the sandbox worker, each
+        in a container of its own with only this run's checkout; they don't run at all while
+        the change is outside Scope, and what they change is held to Scope as well."""
+        args = {"workdir": self.prepared.workdir, "scope": self.prepared.scope}
+        result = await self._control(activities.verify_scope, args, "scope check")
+        if result.violations:
+            result.note = "checks not run: the change must be within Scope first"
+            return result
+        checks = []
+        if self.prepared.checks:
+            timeout = self.p.check_timeout
+            checks = await workflow.execute_activity(
+                activities.run_checks,
+                {"run_id": self.run_id, "stage": stage, "checks": self.prepared.checks, "timeout": timeout, **args},
+                task_queue=SANDBOX_QUEUE, retry_policy=ONCE,
+                schedule_to_start_timeout=timedelta(minutes=10),  # no sandbox worker: fail, don't hang
+                start_to_close_timeout=timedelta(seconds=timeout * len(self.prepared.checks) + 300),
+                heartbeat_timeout=timedelta(minutes=3),
+                summary="checks in the sandbox" if self.ui else None)
+            result = await self._control(activities.verify_scope, args, "scope check after the checks")
+        note = "a check changed paths outside Scope" if result.violations else ""
+        return verify.VerifyResult(changed=result.changed, violations=result.violations, checks=checks, note=note)
+
     def _links(self) -> str:
         info = workflow.info()
         parts = []
@@ -614,8 +639,11 @@ class WorkItemRun:
                     continue
                 impl_login = "/".join(impl.route.split("/")[:2])
                 self._set_stage("verify")
-                result = await self._control(activities.run_verify, {
-                    "workdir": self.prepared.workdir, "scope": self.prepared.scope, "checks": self.prepared.checks})
+                if workflow.patched("isolated-verify"):
+                    result = await self._verify(stage)
+                else:  # runs that reached verify before the sandbox: checks in the control worker
+                    result = await self._control(activities.run_verify, {
+                        "workdir": self.prepared.workdir, "scope": self.prepared.scope, "checks": self.prepared.checks})
                 self.sha = await self._control(activities.commit_push, {
                     "workdir": self.prepared.workdir, "scope": self.prepared.scope, "branch": self.branch,
                     "repository": item.repository,

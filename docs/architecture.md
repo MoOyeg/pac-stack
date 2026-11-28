@@ -22,11 +22,43 @@ PAC's run state, so a restart loses nothing, and every run appears in the Tempor
 | `pac-agent-<cli>-<account>-<pool>` | `agent` (2001) | the agent CLIs' logins only | Temporal, the CLI vendors |
 | `pac-control-api` | `pac-control` (2002) | session key, token hashes | Temporal (route commands only) |
 | `pac-repo-sync` (timer) | `pac` | the reader's git credentials | Gitea |
+| `pac-sandbox` | root, no capabilities | the host's Podman socket, nothing of PAC's | Temporal, Podman |
+| `pac-sandbox-<run>-<stage>-<n>` (one per check, disposable) | `agent` (2001) | the run's checkout only | nothing (`pac_sandbox_network: none`), or the internet |
 
-The control worker and the agents share one thing: the runs directory, which is group
-`pac` and group-writable. The control worker clones a run's checkout there and the agent
-works in it. The agent never sees a credential. A run's commits are made and pushed by the
-control worker.
+The control worker and the agents share one thing: the runs directory, group `pac`. The
+control worker clones a run's checkout there (`runs/<run>/repo`, group-writable) and the
+agent works in it; the agents also write the run's `logs/` and `tmp/`. Everything else is
+the control worker's alone: the runs directory and each run's directory are not
+group-writable, so no agent can rename a checkout or put something else in its place. The
+agent never sees a credential. A run's commits are made and pushed by the control worker.
+
+Nothing in a checkout is trusted, its `.git` included: an agent or a check could have
+written any of it, and git configuration can run programs (`core.fsmonitor`, filters,
+hooks). So the checkout's git metadata lives beside it, in `runs/<run>/git`, which the agents
+can read but not write; the checkout holds only a `.git` file pointing there. The control
+worker's git never discovers a repository from the checkout: each command names the
+metadata and the work tree, after checking no one else can have replaced them or a directory
+above them, with fsmonitor and hooks off, and without ever looking inside a submodule's
+work tree: a submodule counts by the commit its HEAD names, read through `git upload-pack`
+(`pac.forge`). A checkout made
+before this layout (a run in flight across the upgrade) is moved to it the first time the
+control worker uses it, reading the old `.git` only through `git upload-pack`, which git
+keeps safe against an untrusted repository.
+
+An item's Checks are repository code too, so they run in neither of those containers. The
+sandbox worker starts one container per check through Podman: a read-only root filesystem,
+only that run's checkout mounted, a bounded tmpfs for `/tmp` and `HOME`, no capabilities, a
+pids and memory limit inside `pac-agents.slice`, an allowlisted environment, and the
+network the operator chose (none by default, see [configuration.md](configuration.md#the-check-sandbox)).
+Before mounting a checkout, the sandbox worker checks, through its own read-only view of the
+runs directory, that the checkout and the directories above it are the control worker's real
+directories, not links an agent put in their place; the permissions above make that check
+hold until Podman mounts. A timeout or a cancellation removes the container, and with it
+every process the check started; so does the end of every check. A container Podman fails
+to remove fails the check's activity, because it may still be running; a cancellation
+stays the error, with the failed removal noted on it. The sandbox worker itself is the only container that holds the Podman socket; it
+runs nothing but PAC's code, and nothing it starts can reach the socket, the worker, another
+run or a credential. The boundary is Podman's, not an environment scrub.
 
 All agent containers run in the `pac-agents.slice` systemd slice and share its memory and
 process limits. Each has a private, size-limited `/tmp`. An attempt is also stopped when its
@@ -54,7 +86,7 @@ codex:gpt-6-luna]`. The long-lived **Router** workflow keeps route health:
 | claim | Re-reads the item, checks it is ticked and runnable, sets In progress and unticks it (the lock), comments with the run's link. |
 | prepare | A shallow checkout of Base ref from the local mirror, on branch `pac/<item>/<run>`; reads the repository's `pac.yaml`; renders the prompts (spec, numbered exit criteria, scope, checks). |
 | scout | Optional read-only pass on a cheap route; its reply is context for the implementer. |
-| implement → verify | The implementer edits the checkout. Verify checks the changed paths are within Scope and runs the item's Checks. A failure goes back to the implementer, or to the next route. |
+| implement → verify | The implementer edits the checkout. Verify checks the changed paths are within Scope; only then do the item's Checks run, each in a sandbox container of its own; then the scope is checked again, because a check can change files too. A failure goes back to the implementer, or to the next route. |
 | review | A reviewer on a **different account** reads the change read-only and ends with a `CRITERIA:` block (MET / NOT_MET / NOT_YET per criterion) and a disposition. PAC writes Criteria status and a comment. |
 | revise | On CHANGES_REQUESTED, the implementer gets the findings: verify and review again, up to `review_rounds`. |
 | publish | On GO, the control worker commits, pushes and opens the pull request. |
