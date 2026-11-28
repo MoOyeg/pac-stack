@@ -54,9 +54,9 @@ LAUNCHER_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSI
                 "CONTAINER_HOST", "CONTAINER_CONNECTION", "CONTAINER_SSHKEY")
 # What every check sees. The image's PATH stands; sandbox.environment adds to this.
 CHECK_ENV = {"LANG": "C.UTF-8", "HOME": "/tmp/home", "TMPDIR": "/tmp", "PAC_SANDBOX": "1"}
-TAIL = 2000  # characters of output kept, as verify.run_checks keeps
+TAIL = 2000  # characters of output kept
 POLL_SECONDS = 5  # between heartbeats while a check runs
-EXIT_TIMEOUT = 124  # as verify.run_checks (and coreutils' timeout)
+EXIT_TIMEOUT = 124  # as coreutils' timeout
 EXIT_PODMAN = 125  # podman itself failed: the container never ran
 NOT_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 NAME_PREFIX = "pac-sandbox-"
@@ -256,7 +256,7 @@ class Sandbox:
         return CheckResult(list(command), code, output)
 
     def run_checks(self, run_id: str, stage: str, workdir: str, checks, timeout: int, heartbeat=None) -> list[CheckResult]:
-        """Every check in turn, as verify.run_checks does in-process."""
+        """Every check in turn."""
         self.verify_source(workdir)  # refuse the whole stage before any container starts
         return [self.run(run_id, stage, i, workdir, list(command), timeout, heartbeat)
                 for i, command in enumerate(checks)]

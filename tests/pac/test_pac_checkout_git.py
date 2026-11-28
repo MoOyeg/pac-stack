@@ -437,3 +437,31 @@ def test_a_checkout_from_before_whose_git_someone_else_owns_is_refused(world, ot
     with pytest.raises(forge.ForgeError, match="safe.directory"):  # git's ownership refusal
         forge.changed_paths(dest)
     assert not forge.git_dir(dest).exists()
+
+
+# ---- runs from before the sandbox: their checks are never run, wherever they are ----------------
+def test_a_run_from_before_the_sandbox_fails_verify_without_running_its_checks(world, tmp_path, monkeypatch):
+    """A run that reached verify before the isolated-verify patch keeps calling run_verify.
+    It checks the scope and reports every check as not run, so the verification fails: the
+    checks never run in the control worker, whether or not the runs were drained first."""
+    from types import SimpleNamespace
+
+    runs = world[0]
+    monkeypatch.setattr(activities, "CONFIG", SimpleNamespace(routes=SimpleNamespace(runs_dir=str(runs))))
+    dest = clone(world)
+    marker = tmp_path / "check.ran"
+    (dest / "src" / "app.py").write_text("print('changed')\n")
+    (dest / "outside.txt").write_text("out of scope\n")
+    checks = [["sh", "-c", f"touch {marker}"], ["true"]]
+    result = activities.run_verify({"workdir": str(dest), "scope": ["src/"], "checks": checks})
+    assert not marker.exists()  # nothing ran
+    assert not result.ok
+    assert [(c.command, c.returncode) for c in result.checks] == [(checks[0], 126), (checks[1], 126)]
+    assert result.changed == ["outside.txt", "src/app.py"] and result.violations == ["outside.txt"]
+    summary = result.summary()
+    assert "checks no longer run in the control worker" in summary and "starts the item again" in summary
+    # An item without checks has nothing to refuse: the scope decides, as before.
+    (dest / "outside.txt").unlink()
+    clean = activities.run_verify({"workdir": str(dest), "scope": ["src/"], "checks": []})
+    assert clean.ok and clean.note == "" and clean.changed == ["src/app.py"]
+    assert not hasattr(activities.verify, "run_checks")  # no in-process runner left to call

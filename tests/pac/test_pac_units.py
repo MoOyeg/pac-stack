@@ -113,21 +113,15 @@ def test_argv_per_cli():
         agent.argv("other", "m", "p", "/w", 1, read_only=False, max_turns=1)
 
 
-def test_verify_scope_and_checks(tmp_path):
+def test_verify_scope_and_checks():
     assert verify.scope_violations(["docs/x/a.md", "src/y.py"], ["docs/x/"]) == ["src/y.py"]
     assert verify.scope_violations(["docs/x"], ["docs/x/"]) == []
-    results = verify.run_checks(str(tmp_path), [["true"], ["sh", "-c", "exit 3"]])
-    assert [r.returncode for r in results] == [0, 3]
-    # Checks run with the conventional umask whatever the worker's is (the workers use 0002).
-    import os
-    previous = os.umask(0o002)
-    try:
-        umask = verify.run_checks(str(tmp_path), [["sh", "-c", "umask"]])[0]
-    finally:
-        os.umask(previous)
-    assert umask.output.strip() == "0022", umask.output
+    # Checks run only in the sandbox (pac.sandbox; the conventional umask there is checked by
+    # test_pac_sandbox_integration.py): here, how their results decide and read.
+    results = [verify.CheckResult(["true"], 0, ""), verify.CheckResult(["sh", "-c", "exit 3"], 3, "")]
     r = verify.VerifyResult(changed=["a"], violations=[], checks=results)
     assert not r.ok and "exit 3" in r.summary()
+    assert verify.VerifyResult(changed=["a"], checks=results[:1]).ok
     assert prompts.parse_checks("python -m pytest -q 'tests/a b.py'\n\n") == [["python", "-m", "pytest", "-q", "tests/a b.py"]]
 
 

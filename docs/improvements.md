@@ -71,7 +71,21 @@ Acceptance criteria:
   the original failure. Existing checks retain conventional umask behavior.
 - The sandbox mechanism is the one Phase 2 adopts, or the plan records why two are needed.
 
-### Phase 1 status, 2026-11-24: implemented locally, not deployed
+### Phase 1 status, 2026-11-28: implemented and reviewed locally, not deployed, not complete
+
+Phase 1 is complete only when all of these hold:
+
+- [ ] **Validated on the deployment host**, not only rootless here: root Podman running the
+      checks as `2001:2000` under `--cgroup-parent pac-agents.slice`; SELinux with the `:z`
+      labels (the checkout in a check, `runs/` read-only in `pac-sandbox`); the sandbox
+      worker's source check against the real owners (`runs/` 2755 after the deploy, run
+      directories 2755, a swapped checkout refused); a check's container removed on timeout
+      and cancellation; an agent (uid 2001) moving a submodule, committed and pushed.
+- [ ] **The network**: `pac_sandbox_network` stays `none`. `isolated` counts only once the
+      host's addresses are blocked from the `pac-sandbox` subnet and that is tested against
+      the deployment host's firewall.
+- [x] **No checks in the control worker**, for any run: runs on the old verify branch fail
+      verify without running checks (below), whether or not they were drained.
 
 What was built: `src/pac/sandbox.py` (the launcher), a third worker kind
 (`python -m pac.worker sandbox`) on the `pac-sandbox` task queue, the activities
@@ -117,8 +131,10 @@ view of the `pac-sandbox` network. The integration tests ran rootless with
 `--userns=keep-id`.
 
 Deployment: `./deploy.sh --tags pac`. The role builds the images, writes the two units,
-enables `podman.socket`, restarts the workers. A run already at verify finishes that verify
-in the control worker (the patch); every later verify uses the sandbox. Rollback: deploy
+enables `podman.socket`, restarts the workers. A run that verified once before the deploy
+keeps the old branch at every later verify (Temporal keeps a run's answer to a patch), and
+that branch fails verify without running checks; the owner stops it and starts the item
+again. Drain where practical; safety doesn't depend on it. Rollback: deploy
 the previous revision; the role does not remove `pac-sandbox.container` and
 `pac-sandbox.network`, so remove them from `/etc/containers/systemd` by hand and reload
 systemd; a run that already took the `isolated-verify` branch must finish on the new code
@@ -129,9 +145,12 @@ subscription certificates) in `/run/secrets` of every container, as it does for 
 containers; the checkout itself is not size-bounded (as before); the network choice is
 host-wide, not per repository; the sandbox worker is root-equivalent through the socket.
 Checks have no git repository: the checkout's metadata is not mounted into their container
-(before, the check user could not use it either: git refused it as owned by another user). A
-run that takes the unpatched `run_verify` branch still runs its checks in the control worker,
-as the user that owns the git metadata; only runs already at verify when this is deployed do.
+(before, the check user could not use it either: git refused it as owned by another user).
+Runs on the old verify branch (`run_verify`) fail verify instead of running their checks:
+every run that had verified once before the deploy, not only the one at verify then, because
+Temporal keeps a run's answer to a patch. They end at the owner's decision and are restarted.
+Nothing in PAC runs checks in-process any more (`verify.run_checks` is gone;
+`test_pac_checkout_git.py::test_a_run_from_before_the_sandbox_fails_verify_without_running_its_checks`).
 
 ### Phase 1 review follow-up, 2026-11-28
 

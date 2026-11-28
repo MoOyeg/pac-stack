@@ -334,15 +334,3 @@ def test_reap_tries_every_leftover_and_names_the_ones_it_could_not_remove(sb, ho
         sb.reap()
     assert "aaa" not in str(raised.value) and "ccc" not in str(raised.value)
     assert [c[-1] for c in calls(home) if c[0] == "rm"] == ["aaa"] + ["bbb"] * sandbox.REMOVE_ATTEMPTS + ["ccc"]
-
-def test_in_process_checks_keep_working_for_old_runs(tmp_path):
-    """verify.run_checks (activities.run_verify) stays for runs that reached verify before the
-    sandbox; it gets an explicit environment, never the worker's."""
-    from pac import verify
-
-    os.environ["PAC_TEST_SENTINEL"] = "leak"
-    try:
-        out = verify.run_checks(str(tmp_path), [["sh", "-c", "echo ${PAC_TEST_SENTINEL:-clean}"]], env={"PATH": os.environ["PATH"]})
-    finally:
-        del os.environ["PAC_TEST_SENTINEL"]
-    assert out[0].output == "clean"

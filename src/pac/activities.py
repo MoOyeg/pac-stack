@@ -392,15 +392,18 @@ def verify_scope(args: dict) -> verify.VerifyResult:
 
 @activity.defn
 def run_verify(args: dict) -> verify.VerifyResult:
-    """Scope and checks in this worker: for runs that reached this activity before the
-    sandbox existed (workflow patch isolated-verify). New runs use verify_scope and
-    run_checks. The checks see none of this worker's environment. args: workdir, scope, checks."""
+    """Verify for runs that reached it before the sandbox existed (workflow patch
+    isolated-verify: they keep calling this activity, and only this). It used to run the
+    checks here, in the worker that holds the credentials and the git metadata. It no longer
+    runs them at all: the scope is still checked, and every check is reported as not run,
+    so the verification fails, whatever the operator did or didn't drain before deploying.
+    New runs use verify_scope and run_checks. args: workdir, scope, checks."""
     changed = pac_forge.changed_paths(checkout_of(args))
     violations = verify.scope_violations(changed, args["scope"])
-    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "LANG": "C.UTF-8",
-           "HOME": os.environ.get("HOME", "/tmp")}
-    results = verify.run_checks(args["workdir"], args["checks"], env=env)
-    return verify.VerifyResult(changed=changed, violations=violations, checks=results)
+    checks = [verify.CheckResult(list(command), verify.EXIT_NOT_RUN, verify.NOT_RUN_OUTSIDE_SANDBOX)
+              for command in args["checks"]]
+    return verify.VerifyResult(changed=changed, violations=violations, checks=checks,
+                               note=verify.NOT_RUN_OUTSIDE_SANDBOX if checks else "")
 
 
 # ---- the sandbox worker ------------------------------------------------------------------------

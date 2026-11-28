@@ -137,9 +137,10 @@ pac_agent_tmp_size: 2G
 pac_attempt_scratch_gb: 20
 pac_free_floor_gb: 15
 # The check sandbox: each of an item's Checks runs in a disposable container of its own, with
-# only the run's checkout (docs/architecture.md). Its network: none, or isolated (the
-# pac-sandbox Podman network: no other container of the stack is reachable, the internet is,
-# for dependency downloads; docs/configuration.md on what the host still exposes).
+# only the run's checkout (docs/architecture.md). Its network: keep none. isolated (the
+# pac-sandbox Podman network: no other container of the stack, but the internet and the
+# host's published ports) is incomplete until host addresses are blocked from it and that is
+# tested on the deployment host (docs/configuration.md).
 pac_sandbox_network: none
 pac_sandbox_image: "{{ images.pac_agent }}"   # has the build toolchain the checks need
 pac_sandbox_memory: 4G                        # per check
