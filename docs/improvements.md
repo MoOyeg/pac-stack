@@ -71,16 +71,17 @@ Acceptance criteria:
   the original failure. Existing checks retain conventional umask behavior.
 - The sandbox mechanism is the one Phase 2 adopts, or the plan records why two are needed.
 
-### Phase 1 status, 2026-11-28: implemented and reviewed locally, not deployed, not complete
+### Phase 1 status, 2026-11-28: validated on a deployment host; not complete (network isolation open)
 
 Phase 1 is complete only when all of these hold:
 
-- [ ] **Validated on the deployment host**, not only rootless here: root Podman running the
+- [x] **Validated on the deployment host**, not only rootless here: root Podman running the
       checks as `2001:2000` under `--cgroup-parent pac-agents.slice`; SELinux with the `:z`
       labels (the checkout in a check, `runs/` read-only in `pac-sandbox`); the sandbox
       worker's source check against the real owners (`runs/` 2755 after the deploy, run
       directories 2755, a swapped checkout refused); a check's container removed on timeout
       and cancellation; an agent (uid 2001) moving a submodule, committed and pushed.
+      Evidence: "Deployment-host validation, 2026-11-28" below.
 - [ ] **The network**: `pac_sandbox_network` stays `none`. `isolated` counts only once the
       host's addresses are blocked from the `pac-sandbox` subnet and that is tested against
       the deployment host's firewall.
@@ -151,6 +152,42 @@ every run that had verified once before the deploy, not only the one at verify t
 Temporal keeps a run's answer to a patch. They end at the owner's decision and are restarted.
 Nothing in PAC runs checks in-process any more (`verify.run_checks` is gone;
 `test_pac_checkout_git.py::test_a_run_from_before_the_sandbox_fails_verify_without_running_its_checks`).
+
+### Deployment-host validation, 2026-11-28
+
+Host: a fresh Fedora 45 VM (8 vCPU, 32 GB, kernel 7.2.11-300.fc45, Podman 6.1.3, root
+Podman, SELinux enforcing), deployed with `./deploy.sh` and the default settings except
+`enable_tekton: false` (CI is not part of the sandbox). Deployed first at `main` (`ccbf9b2`,
+`runs/` 2775 and no sandbox, as an existing installation), then upgraded to this branch.
+
+The upgrade found a defect the rootless tests could not: **`pac-sandbox` crash-looped**.
+SELinux does not let a confined container (`container_t`) connect to Podman's socket
+(`permission denied`, the socket is `var_run_t`); relabelling the socket with `:z` does not
+help, and the deploy still reported success, because systemd had started the unit. The unit
+now sets `SecurityLabelDisable=true` (`spc_t`) for that one container. It is root-equivalent
+through the socket anyway; the check containers it starts are still labelled and confined
+(`container_t`, verified below). After the fix the worker started, reaped nothing and stayed
+up.
+
+`tools/validate-sandbox-host.sh` then ran on the host (as root, PAC's own code in the
+deployed containers, a throwaway run, mirror and bare remote; nothing pushed to Gitea): **41
+checks, all passed**, nothing left behind. What they showed:
+
+| Area | Observed on the host |
+|---|---|
+| Upgrade | `runs/` went from 2775 to 2755 (2000:2000); a new run directory 2755, its git metadata 2750 beside the checkout, the checkout 2775 with a `.git` pointer file |
+| What an agent can't do (uid 2001, in its own container) | write the checkout: yes; rename the checkout or the run directory, add a link beside the checkout, write the git metadata: all refused. The sandbox worker sees `runs/` read-only |
+| A check, as deployed | ran as 2001:2000, SELinux `container_t` with its own MCS categories, umask 0022, no git metadata and no Podman socket in the container, no PAC credential in its environment, loopback only, read-only root; its write landed in the checkout as 2001:2000, 644 |
+| From the host, while a check runs | its process is 2001:2000, in `pac.slice/pac-agents.slice/libpod-….scope`, with 4 GiB memory and 1024 pids limits |
+| What is mounted | a link in place of the checkout: refused ("not a directory"); a group-writable run directory: refused ("writable by group"); no container started for either |
+| Cleanup | a timeout returns 124 and its container is gone; a cancellation propagates unchanged and its container is gone |
+| Submodule by an agent | the submodule's repository is uid 2001's; the scope check reports `sub`; the control worker's commit records the agent's submodule commit and pushes it; the submodule's planted clean filter ran nothing |
+| Old runs | `run_verify` reports the check not run (126) and it did not run |
+
+Not covered here: a full work-item run through Temporal with signed-in agent CLIs (none were
+signed in on the test host; the workflow's calls are covered by
+`tests/pac/test_pac_workflow.py` on Temporal's test server), and `pac_sandbox_network:
+isolated`, which stays open (above).
 
 ### Phase 1 review follow-up, 2026-11-28
 

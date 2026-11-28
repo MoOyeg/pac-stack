@@ -22,7 +22,7 @@ PAC's run state, so a restart loses nothing, and every run appears in the Tempor
 | `pac-agent-<cli>-<account>-<pool>` | `agent` (2001) | the agent CLIs' logins only | Temporal, the CLI vendors |
 | `pac-control-api` | `pac-control` (2002) | session key, token hashes | Temporal (route commands only) |
 | `pac-repo-sync` (timer) | `pac` | the reader's git credentials | Gitea |
-| `pac-sandbox` | root, no capabilities | the host's Podman socket, nothing of PAC's | Temporal, Podman |
+| `pac-sandbox` | root, no capabilities, not SELinux-confined (`spc_t`: a confined container can't reach Podman's socket) | the host's Podman socket, nothing of PAC's | Temporal, Podman |
 | `pac-sandbox-<run>-<stage>-<n>` (one per check, disposable) | `agent` (2001) | the run's checkout only | nothing (`pac_sandbox_network: none`), or the internet |
 
 The control worker and the agents share one thing: the runs directory, group `pac`. The
