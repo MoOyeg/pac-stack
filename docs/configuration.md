@@ -130,6 +130,7 @@ resume one.
 | `pac_attempt_scratch_gb` | 20 | an attempt's checkout and scratch space, past which it is stopped |
 | `pac_free_floor_gb` | 15 | free disk the attempts must leave |
 | `pac_sandbox_network` | `none` | the check containers' network: keep `none`; `isolated` (below) is not ready for use |
+| `pac_sandbox_network_accept_host_exposure` | `false` | the deploy refuses `isolated` unless this is `true` (below) |
 | `pac_sandbox_image` | `images.pac_agent` | the image the checks run in (it has the build toolchain) |
 | `pac_sandbox_memory` / `pac_sandbox_pids` | `4G` / 1024 | limits of each check's container |
 | `pac_sandbox_concurrency` | 4 | checks running at once, across all runs |
@@ -146,7 +147,22 @@ a disposable container of its own, started by the `pac-sandbox` worker ([archite
 The container has the run's checkout, a read-only root filesystem, a `/tmp` of
 `pac_agent_tmp_size`, no capabilities, the memory and pids limits above, and this
 environment: `LANG`, `HOME=/tmp/home`, `TMPDIR=/tmp`, `PAC_SANDBOX=1` and the image's `PATH`.
-Nothing of the control worker's reaches it.
+Nothing of the control worker's reaches it. Its `/run/secrets` is an empty, read-only tmpfs:
+Podman's `mounts.conf` otherwise puts the host's default mounts there in every container (on
+RHEL, `/usr/share/rhel/secrets`: the subscription certificate and its private key). The agent
+containers get the same empty `/run/secrets`. Before the check's command, the container's
+first process (`src/pac/sandbox_guard.sh`, run as `--entrypoint /bin/sh`) reads its own mount
+table. It refuses to run the check (exit 126, "refused to run the check") unless every mount
+is one PAC expects, by destination, filesystem, source and options:
+- the checkout, from its run directory, `nosuid,nodev`;
+- `/run/secrets` as that empty tmpfs;
+- the mounts Podman sets up for every container;
+- all of them private, so nothing mounted on the host later can appear inside.
+
+`sandbox.environment` may not set dynamic-loader or shell-startup variables (`LD_*`,
+`BASH_ENV`, `ENV`, `IFS`, …). So a `mounts.conf` entry aimed
+at another path stops every check instead of reaching it. The agent containers have no such
+guard yet, and `tools/validate-sandbox-host.sh` reports such an entry.
 
 `pac_sandbox_network` decides what a check can reach:
 
@@ -161,7 +177,14 @@ Tekton Dashboard) is reachable from the network's gateway address, as from any c
 network. Temporal is bound to `127.0.0.1` by default and is not. Closing it means blocking
 the `pac-sandbox` network's subnet from every address of the host, in the deployment host's
 own firewall, and testing that there; until the deployer does that, `isolated` stays
-incomplete. Secrets and the control plane are never on that path: Gitea's API still needs a
+incomplete, and the deploy refuses it unless `pac_sandbox_network_accept_host_exposure: true`
+says the operator accepts the exception. The flag is rendered into `routes.yaml` as
+`sandbox.host_exposure_acknowledged`, which PAC checks too. With it, the sandbox worker
+reports the network as *not isolated, exposure acknowledged*. Only `none` is reported as
+isolated. The same class of exposure shows with rootless
+Podman: a check on an `isolate=strict` network reached a listener on the host's `0.0.0.0`
+through `host.containers.internal` (2026-11-28, RHEL 9.6, Podman 5.4); with `none` it reached
+nothing (`tests/pac/test_pac_sandbox_integration.py::test_no_network_reaches_no_listener_of_the_host`). Secrets and the control plane are never on that path: Gitea's API still needs a
 token, and the sandbox has none.
 
 Checks that need credentials (a private package index) get them through the image or through

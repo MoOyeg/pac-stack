@@ -86,13 +86,121 @@ def test_a_check_sees_its_checkout_and_nothing_of_the_launcher(runs):
     assert result.output.count("No such file or directory") == 2  # the other run's secret and the credentials
     files = result.output.split("---files")[1].split("---others")[0]
     assert "run1" in files and "run2" not in files and "publisher.credentials" not in files, files
-    # /run/secrets holds what the host's containers mounts.conf gives every container (on RHEL
-    # the subscription certificates), nothing of PAC's.
     assert "the checkout" in result.output
     # Its own pid namespace: pid 1 is the check itself (the wrapper execs it), the launcher is
     # not there to signal or read.
     procs = result.output.split("---procs")[1].strip().splitlines()
     assert procs[0] == "bash" and int(procs[1]) < 10, procs
+
+
+def test_the_hosts_default_mounts_are_not_in_a_check(runs):
+    """Podman's mounts.conf gives every container the host's default mounts in /run/secrets (on
+    RHEL the entitlement certificate and its private key). A check gets an empty, read-only
+    /run/secrets instead. The control shows what a plain container on this host gets, so the
+    test also says whether the host had anything to hide."""
+    listing = "find /run/secrets -mindepth 1 2>/dev/null | head -50; echo rc=$?; touch /run/secrets/x 2>&1 | tail -1"
+    plain = podman("run", "--rm", "--network", "none", IMAGE, "sh", "-c", listing)
+    exposed = [line for line in plain.stdout.splitlines() if line.startswith("/run/secrets/")]
+    result = check(make(runs), runs, listing)
+    assert result.returncode == 0, result.output
+    inside = [line for line in result.output.splitlines() if line.startswith("/run/secrets/")]
+    assert inside == [], f"a check sees the host's default mounts: {inside}"
+    assert "Read-only file system" in result.output  # a check can't plant anything there either
+    if not exposed:
+        pytest.skip("this host's mounts.conf mounts nothing in /run/secrets: the mask was not exercised")
+
+
+def test_a_mount_nobody_asked_for_stops_the_check_before_it_runs(runs, tmp_path):
+    """A default mount Podman adds outside /run/secrets (a mounts.conf entry aimed at /etc/pki/…)
+    can't be masked by path in advance. The container's first process reads its own mount table
+    and refuses anything but the checkout and Podman's own: the check's command never runs.
+    Simulated here with an extra volume (this host's rootless Podman ignores a per-process
+    default_mounts_file, and its user mounts.conf is shared with other containers);
+    tools/validate-sandbox-host.sh covers the real mounts.conf on the deployment host."""
+    inherited = tmp_path / "inherited"
+    inherited.mkdir()
+    (inherited / "token").write_text("SENTINEL-INHERITED\n")
+    marker = runs / "run1" / "repo" / "check-ran"
+    script = f"touch {marker}; cat /etc/pki/pac-inherited/token"
+    extra = ("--volume", f"{inherited}:/etc/pki/pac-inherited:ro,z")
+    sb = make(runs, podman_args=make(runs).podman_args + extra)
+    result = check(sb, runs, script)
+    assert result.returncode == sandbox.EXIT_NOT_RUN, result.output
+    assert f"{sandbox.MOUNT_REFUSED} unexpected mount at /etc/pki/pac-inherited" in result.output
+    assert "SENTINEL" not in result.output and not marker.exists()
+    # Control: without the extra mount the same sandbox runs the check.
+    assert check(make(runs), runs, f"touch {marker}").returncode == 0 and marker.exists()
+
+
+@pytest.mark.parametrize("change, refusal", [
+    ("source", "the checkout comes from"),          # the guard is told another host directory
+    ("options", "is not mounted nosuid"),           # the checkout without nosuid,nodev
+    ("propagation", "is not a private mount"),       # a mount that would see the host's later mounts
+])
+def test_the_guard_checks_the_checkouts_source_and_options(runs, change, refusal):
+    """Not only where things are mounted: the checkout must come from the run's directory on
+    the host, be nosuid,nodev, and be private. Each case changes one thing in the launcher's
+    own `podman run` and runs it for real; the check never runs."""
+    sb = make(runs)
+    workdir = str(runs / "run1" / "repo")
+    marker = runs / "run1" / "repo" / "check-ran"
+    args = sb.argv(sandbox.Sandbox.container_name("run1", f"guard-{change}", 0), "run1", workdir,
+                   ["touch", str(marker)])
+    volume = args.index("--volume") + 1
+    if change == "source":
+        args[args.index("pac-sandbox") + 2] = "/srv/elsewhere/run1/repo"  # the guard's HOST_CHECKOUT
+    elif change == "options":
+        args[volume] = args[volume].replace(",nosuid,nodev", "")
+    else:
+        args[volume] += ",rslave"
+    done = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+    if change == "propagation" and done.returncode == 125:
+        pytest.skip(f"this Podman won't make an rslave volume: {done.stderr.strip()[:200]}")
+    assert done.returncode == sandbox.EXIT_NOT_RUN, done.stdout + done.stderr
+    assert refusal in done.stderr and not marker.exists(), done.stderr
+
+
+def test_no_network_reaches_no_listener_of_the_host(runs):
+    """A server on every address of the host (0.0.0.0) answers the host itself, and not a check
+    with no network: not on the host's address, nor on the names and addresses Podman gives
+    containers for the host (host.containers.internal; pasta's 169.254.1.2)."""
+    import socket
+    import threading
+
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("0.0.0.0", 0))
+    server.listen(16)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        server.settimeout(0.5)
+        while not stop.is_set():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                continue
+            conn.sendall(b"HOST-LISTENER\n")
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        probe = socket.create_connection(("127.0.0.1", port), timeout=5)
+        assert probe.recv(64) == b"HOST-LISTENER\n"  # control: the listener answers
+        probe.close()
+        routes = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True,
+                                check=False)
+        addresses = [field.split("/")[0] for line in routes.stdout.splitlines()
+                     for i, field in enumerate(line.split()) if i > 0 and line.split()[i - 1] == "inet"]
+        targets = ["127.0.0.1", "host.containers.internal", "169.254.1.2", *addresses]
+        script = "".join(f"timeout 5 bash -c 'exec 3<>/dev/tcp/{t}/{port} && head -1 <&3' 2>&1; " for t in targets)
+        result = check(make(runs), runs, script + "echo done", timeout=120)
+        assert "done" in result.output, result.output
+        assert "HOST-LISTENER" not in result.output, result.output
+    finally:
+        stop.set()
+        server.close()
 
 
 def test_writes_land_in_the_checkout_with_the_conventional_umask(runs):

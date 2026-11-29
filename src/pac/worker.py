@@ -104,8 +104,8 @@ async def sandbox(routes):
     client = await Client.connect(routes.temporal_address, namespace=routes.namespace)
     activities.configure_sandbox(sb)
     left = sb.reap()  # containers of checks the previous worker didn't live to finish
-    log.info("sandbox worker on %s: image %s, network %s, %d at once; removed %d leftover container(s)",
-             SANDBOX_QUEUE, sb.image, sb.network, sb.concurrency, len(left))
+    log.info("sandbox worker on %s: image %s, %s, %d at once; removed %d leftover container(s)",
+             SANDBOX_QUEUE, sb.image, sb.isolation(), sb.concurrency, len(left))
     worker = Worker(client, task_queue=SANDBOX_QUEUE, activities=activities.SANDBOX_ACTIVITIES,
                     activity_executor=ThreadPoolExecutor(sb.concurrency), max_concurrent_activities=sb.concurrency)
     await worker.run()

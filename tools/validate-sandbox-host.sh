@@ -45,6 +45,24 @@ for unit in podman.socket pac-control-worker pac-sandbox "$AGENT"; do
   check "$unit is active" systemctl is-active --quiet "$unit"
 done
 
+# ---- Podman's default mounts (mounts.conf) ----------------------------------------------------------
+echo "== Podman's default mounts stay out of the agents and the checks"
+# Checks and agents cover /run/secrets with an empty tmpfs. An entry aimed elsewhere reaches the
+# agents, and the checks' mount guard refuses to run any check while it is there.
+files="/usr/share/containers/mounts.conf /etc/containers/mounts.conf"
+override=$(grep -hsE '^[[:space:]]*default_mounts_file[[:space:]]*=' /usr/share/containers/containers.conf \
+  /etc/containers/containers.conf /etc/containers/containers.conf.d/*.conf | tail -1 | sed -E 's/.*=[[:space:]]*"?([^"]*)"?.*/\1/')
+[[ -n "$override" ]] && { echo "      containers.conf sets default_mounts_file = $override"; files="$override"; }
+other=$(grep -hsvE '^[[:space:]]*(#|$)' $files | grep -vE ':/run/secrets/?$')
+[[ -z "$other" ]] && pass "mounts.conf mounts nothing outside /run/secrets" || fail "mounts.conf mounts something outside /run/secrets (agents see it; every check is refused): $other"
+# containers.conf can add volumes to every container, or put containers in the host's
+# namespaces; the guard sees a whole host tmpfs at /tmp-like paths as Podman's own.
+confs="/usr/share/containers/containers.conf /etc/containers/containers.conf /etc/containers/containers.conf.d/*.conf"
+risky=$(grep -hsE '^[[:space:]]*(volumes|ipcns|pidns)[[:space:]]*=' $confs | grep -vE '=[[:space:]]*"?(private|)"?[[:space:]]*$')
+[[ -z "$risky" ]] && pass "containers.conf adds no volumes and no host namespaces" || fail "containers.conf sets: $risky"
+n=$(agent sh -c 'find /run/secrets -mindepth 1 2>/dev/null | wc -l' </dev/null)
+[[ "$n" == 0 ]] && pass "an agent's /run/secrets is empty" || fail "an agent's /run/secrets is empty (it has $n entries)"
+
 # ---- the run directory, as the control worker makes it -----------------------------------------
 echo "== setup: a run directory, mirror (with a submodule) and bare remote of its own"
 ctl bash -euc "
@@ -98,6 +116,7 @@ ls /run/podman/podman.sock >/dev/null 2>&1 && echo socket=visible || echo socket
 env | grep -c -E "^PAC_(OPENPROJECT|GITEA|TEMPORAL)|TOKEN|API_KEY" | sed "s/^/secrets=/"
 ls -A /sys/class/net | tr "\n" " " | sed "s/^/net=/"; echo
 touch /usr/x 2>/dev/null && echo rootfs=writable || echo rootfs=read-only
+echo secrets_entries=\$(find /run/secrets -mindepth 1 2>/dev/null | wc -l)
 mkdir -p made && echo hi > made/file && echo wrote=ok
 '''
 r = sb.run("$ID", "validate", 0, "$BASE/repo", ["sh", "-c", script], 120)
@@ -115,6 +134,8 @@ grep -q "socket=absent" <<<"$out" && pass "the Podman socket is not in the conta
 grep -q "secrets=0" <<<"$out" && pass "no PAC credential in its environment" || fail "no PAC credential in its environment"
 grep -qE "net=lo ?$" <<<"$out" && pass "network none: loopback only" || fail "network none: loopback only"
 grep -q "rootfs=read-only" <<<"$out" && pass "read-only root filesystem" || fail "read-only root filesystem"
+grep -q "secrets_entries=0" <<<"$out" && pass "/run/secrets is empty (no mounts.conf default mounts)" || fail "/run/secrets is empty (no mounts.conf default mounts)"
+grep -q "pac-sandbox: refused" <<<"$out" && fail "the mount guard refused the check: a mount Podman adds on this host is not expected" || pass "the mount guard accepts this host's container mounts"
 f=$RUNS_HOST/$ID/repo/made/file
 [[ "$(stat -c '%u:%g %a' "$f" 2>/dev/null)" == "2001:2000 644" ]] && pass "its write landed in the checkout as 2001:2000, 644" \
   || fail "its write landed as 2001:2000 644 (it is $(stat -c '%u:%g %a' "$f" 2>/dev/null))"

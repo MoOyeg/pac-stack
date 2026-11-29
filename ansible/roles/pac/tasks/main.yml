@@ -1,4 +1,17 @@
 ---
+# isolated still reaches the host's own listeners (the gateway address, and with rootless Podman
+# host.containers.internal), so it is refused unless the operator says they accept that open
+# exception (docs/configuration.md#the-check-sandbox). none is the supported choice.
+- name: The check sandbox's network is a supported choice
+  ansible.builtin.assert:
+    that:
+      - pac_sandbox_network in ['none', 'isolated']
+      - pac_sandbox_network == 'none' or (pac_sandbox_network_accept_host_exposure | default(false) | bool)
+    fail_msg: >-
+      pac_sandbox_network is {{ pac_sandbox_network }}. Use none (the default). isolated is not ready
+      for use: a check on it can reach services listening on the host's addresses. To run it anyway,
+      knowing that, also set pac_sandbox_network_accept_host_exposure: true.
+
 - name: Credentials PAC needs
   block:
     - name: The tracker API key and the forge tokens are stored

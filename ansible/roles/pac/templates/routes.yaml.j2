@@ -14,6 +14,10 @@ sandbox:
   image: {{ pac_sandbox_image }}
   runs_host_dir: {{ stack_root }}/pac/runs
   network: {{ 'pac-sandbox' if pac_sandbox_network == 'isolated' else 'none' }}
+{% if pac_sandbox_network == 'isolated' %}
+  # isolated reaches the host's listeners: an acknowledged exposure, not isolation.
+  host_exposure_acknowledged: {{ pac_sandbox_network_accept_host_exposure | bool | lower }}
+{% endif %}
   user: "2001:2000"
   memory: {{ pac_sandbox_memory }}
   pids: {{ pac_sandbox_pids }}

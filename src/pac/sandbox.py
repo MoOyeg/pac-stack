@@ -10,6 +10,12 @@ and starts one container per check:
   - no capabilities, no new privileges, a pids limit, a memory limit, the agents' slice;
   - the network is `none`, or an isolated network for dependency downloads;
   - the environment is the allowlist below, nothing of the worker's;
+  - /run/secrets is an empty read-only tmpfs: Podman's mounts.conf otherwise puts the host's
+    default mounts there in every container (on RHEL, the subscription certificate and its
+    private key). A mount the container asks for at that path takes its place;
+  - before the check's command, the container's first process reads its own mount table and
+    refuses (exit 126, the check not run) any mount point but the checkout and what Podman
+    sets up for every container (MOUNT_GUARD): a mounts.conf entry aimed elsewhere included;
   - the conventional umask (verify.CHECK_UMASK).
 
 The checkout is mounted only once it is known to be one no agent or check can have swapped
@@ -43,7 +49,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from pac.config import Routes
-from pac.verify import CHECK_UMASK, CheckResult
+from pac.verify import CHECK_UMASK, EXIT_NOT_RUN, CheckResult
 
 log = logging.getLogger("pac.sandbox")
 
@@ -54,6 +60,25 @@ LAUNCHER_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSI
                 "CONTAINER_HOST", "CONTAINER_CONNECTION", "CONTAINER_SSHKEY")
 # What every check sees. The image's PATH stands; sandbox.environment adds to this.
 CHECK_ENV = {"LANG": "C.UTF-8", "HOME": "/tmp/home", "TMPDIR": "/tmp", "PAC_SANDBOX": "1"}
+# Where Podman's mounts.conf puts the host's default mounts (on RHEL: /usr/share/rhel/secrets,
+# the entitlement certificate and key). Covered by an empty, read-only tmpfs: Podman skips a
+# default mount whose destination the container already mounts. mounts.conf entries aimed
+# elsewhere are not covered here; tools/validate-sandbox-host.sh reports them on the host.
+SECRETS_DIR = "/run/secrets"
+SECRETS_MASK = f"{SECRETS_DIR}:ro,size=4k,mode=0755"
+# The first thing in a check's container (sandbox_guard.sh, shell builtins only): every mount
+# must be one PAC expects, by destination, filesystem, source and options, or the check is not
+# run (exit 126, MOUNT_REFUSED). Then the umask, HOME, and the check's command.
+MOUNT_REFUSED = "pac-sandbox: refused to run the check:"
+MOUNT_GUARD = (Path(__file__).with_name("sandbox_guard.sh").read_text()
+               + f'umask {CHECK_UMASK}\nmkdir -p -- "$HOME"\nexec "$@"\n')
+# The only extra `podman run` flags routes.yaml may add (tests and rootless development). An
+# allowlist: a denylist misses -v/src:/dst, --ipc=host, --privileged, --env LD_PRELOAD=...
+PODMAN_ARGS_ALLOWED = frozenset({"--userns=keep-id"})
+# Environment names the operator's sandbox.environment may not set: they change what the dynamic
+# loader or the shell does before the guard has looked.
+UNSAFE_ENV = re.compile(r"^(LD_|GLIBC_|MALLOC_|GCONV_PATH$|NLSPATH$|HOSTALIASES$|LOCALDOMAIN$|RES_OPTIONS$|"
+                        r"BASH_ENV$|ENV$|SHELLOPTS$|BASHOPTS$|PS4$|IFS$|CDPATH$|BASH_FUNC_)")
 TAIL = 2000  # characters of output kept
 POLL_SECONDS = 5  # between heartbeats while a check runs
 EXIT_TIMEOUT = 124  # as coreutils' timeout
@@ -88,12 +113,16 @@ class Sandbox:
     podman_args: tuple[str, ...] = ()  # extra `podman run` flags (tests: --userns=keep-id)
     environment: dict[str, str] = field(default_factory=dict)  # added to CHECK_ENV
     concurrency: int = 4  # checks at once (the worker's activity slots)
+    # A network other than none reaches the host's own listeners (docs/configuration.md): that is
+    # an exposure the operator acknowledges, not isolation. from_routes refuses it unacknowledged.
+    host_exposure_acknowledged: bool = False
 
     @classmethod
     def from_routes(cls, routes: Routes) -> Sandbox:
         data = dict(routes.sandbox or {})
         unknown = set(data) - {"image", "runs_host_dir", "network", "user", "memory", "pids", "tmp_size",
-                               "cgroup_parent", "podman", "podman_args", "environment", "concurrency"}
+                               "cgroup_parent", "podman", "podman_args", "environment", "concurrency",
+                               "host_exposure_acknowledged"}
         if unknown:
             raise ValueError(f"routes.yaml sandbox: unknown keys {sorted(unknown)}")
         for key in ("image", "runs_host_dir"):
@@ -108,6 +137,7 @@ class Sandbox:
             podman_args=tuple(str(a) for a in (data.get("podman_args") or ())),
             environment={str(k): str(v) for k, v in (data.get("environment") or {}).items()},
             concurrency=int(data.get("concurrency", 4)),
+            host_exposure_acknowledged=data.get("host_exposure_acknowledged", False) is True,
         )
         if not PurePosixPath(sb.runs_host_dir).is_absolute():
             raise ValueError("routes.yaml sandbox: runs_host_dir must be absolute")
@@ -117,8 +147,16 @@ class Sandbox:
             raise ValueError("routes.yaml sandbox: pids or concurrency out of range")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sb.network):
             raise ValueError(f"routes.yaml sandbox: not a network name: {sb.network!r}")
-        if any(a.startswith(("--volume", "--mount")) or a in ("-v", "--mount") for a in sb.podman_args):
-            raise ValueError("routes.yaml sandbox: podman_args must not add mounts")
+        if sb.network != "none" and not sb.host_exposure_acknowledged:
+            raise ValueError(f"routes.yaml sandbox: network {sb.network} lets a check reach the host's listeners; "
+                             "use none, or set host_exposure_acknowledged: true to accept that exposure")
+        unknown_args = [a for a in sb.podman_args if a not in PODMAN_ARGS_ALLOWED]
+        if unknown_args:
+            raise ValueError(f"routes.yaml sandbox: podman_args may only be {sorted(PODMAN_ARGS_ALLOWED)}, "
+                             f"not {unknown_args}")
+        for key in sb.environment:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or UNSAFE_ENV.match(key):
+                raise ValueError(f"routes.yaml sandbox: environment may not set {key!r}")
         return sb
 
     # ---- paths and names --------------------------------------------------------------------
@@ -166,6 +204,14 @@ class Sandbox:
                 raise SandboxError(f"{path} is writable by group or others (mode {oct(st.st_mode & 0o7777)}), "
                                    "so its entries could be swapped: not mounted")
 
+    def isolation(self) -> str:
+        """What the network setting amounts to, in words for logs and status: isolation only
+        for none; anything else is an exposure the operator acknowledged."""
+        if self.network == "none":
+            return "network none: no network (isolated)"
+        return (f"network {self.network}: NOT isolated -- the host's listeners are reachable; "
+                "exposure acknowledged by the operator")
+
     def check_uid(self) -> int | None:
         uid = self.user.split(":", 1)[0]
         return int(uid) if uid.isdigit() else None
@@ -188,11 +234,16 @@ class Sandbox:
             self.podman, "run", "--rm", "--name", name,
             "--label", f"{LABEL}=1", "--label", f"pac.run={run_id}",
             "--network", self.network,
-            "--read-only", "--tmpfs", f"/tmp:rw,size={self.tmp_size},mode=1777",
+            # Namespaces stated here, not left to containers.conf (ipcns=host would give a check
+            # the host's /dev/shm, pidns=host its processes).
+            "--ipc", "private", "--pid", "private", "--uts", "private", "--cgroupns", "private",
+            "--read-only", "--tmpfs", f"/tmp:rw,size={self.tmp_size},mode=1777", "--tmpfs", SECRETS_MASK,
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--umask", f"0{CHECK_UMASK}",
             "--pids-limit", str(self.pids), "--memory", self.memory,
-            "--volume", f"{self.host_path(workdir)}:{workdir}:z", "--workdir", workdir,
+            "--volume", f"{self.host_path(workdir)}:{workdir}:z,nosuid,nodev", "--workdir", workdir,
+            # No image entrypoint before the guard; the image's /bin/sh runs it.
+            "--entrypoint", "/bin/sh",
         ]
         if self.user:
             args += ["--user", self.user]
@@ -201,7 +252,7 @@ class Sandbox:
         args += list(self.podman_args)
         for key, value in self.check_env().items():
             args += ["--env", f"{key}={value}"]
-        args += [self.image, "sh", "-c", f'umask {CHECK_UMASK}; mkdir -p -- "$HOME"; exec "$@"', "sh", *command]
+        args += [self.image, "-c", MOUNT_GUARD, "pac-sandbox", workdir, self.host_path(workdir), *command]
         return args
 
     # ---- running -------------------------------------------------------------------------------
@@ -253,6 +304,8 @@ class Sandbox:
         output = "".join(tail).strip()
         if code == EXIT_PODMAN:
             output = "the sandbox could not start (podman exit 125)\n" + output
+        elif code == EXIT_NOT_RUN and MOUNT_REFUSED in output:
+            log.error("check not run, its container had a mount it must not: %s", output[-300:])
         return CheckResult(list(command), code, output)
 
     def run_checks(self, run_id: str, stage: str, workdir: str, checks, timeout: int, heartbeat=None) -> list[CheckResult]:

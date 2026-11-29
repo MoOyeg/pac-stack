@@ -15,6 +15,9 @@ Volume={{ stack_root }}/pac/tmp:/var/lib/pac/tmp:z
 Volume={{ stack_root }}/pac/agent-home:/home/agent:z
 # A private, bounded /tmp: whatever an agent runs can't fill the host's.
 Tmpfs=/tmp:rw,size={{ pac_agent_tmp_size }},mode=1777
+# Empty and read-only: in its place Podman's mounts.conf would put the host's default mounts
+# (on RHEL the subscription certificate and its private key) where agent commands can read them.
+Tmpfs=/run/secrets:ro,size=4k,mode=0755
 PodmanArgs=--umask=0002 --pids-limit={{ pac_agents_tasks_max }}
 Exec=python -m pac.worker agent --routes /etc/pac/routes.yaml --pool {{ route }}
 

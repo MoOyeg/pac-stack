@@ -3,6 +3,7 @@ passed or inherited), path mapping, settings, exit codes, timeout, cancellation 
 The boundary itself is tested against a real Podman in test_pac_sandbox_integration.py."""
 
 import dataclasses
+import subprocess
 import os
 import stat
 import sys
@@ -19,11 +20,14 @@ STUB = r'''#!/bin/bash
 # A podman stand-in: logs every call under $HOME, runs a `run` command's check in place.
 # $HOME/rm.sh, when present, decides what `rm` does; $HOME/exists, whether a container is there.
 log="$HOME/podman.log"
-printf '%s\n' "$*" >> "$log"
+printf '%s\n' "$*" | tr '\n' ' ' >> "$log"; echo >> "$log"   # one line per call (the guard has newlines)
 case "$1" in
   run)
-    while [ "$1" != "stub-image" ]; do shift; done; shift
-    exec "$@" ;;
+    # After the image: sh -c WRAPPER sh WORKDIR COMMAND... The wrapper's mount guard is for a
+    # container's mount table, not this host's (it is tested with a real Podman): run the rest
+    # of the wrapper, umask and HOME, as the container would.
+    while [ "$1" != "stub-image" ]; do shift; done; shift 6
+    umask 022; exec "$@" ;;
   rm) [ -f "$HOME/rm.sh" ] && exec bash "$HOME/rm.sh" "$@"; exit 0 ;;
   container) [ -f "$HOME/exists" ] && exit 0; exit 1 ;;
   ps) cat "$HOME/ps.txt" 2>/dev/null; exit 0 ;;
@@ -88,19 +92,30 @@ def test_argv_mounts_the_checkout_and_nothing_else(sb, workdir, monkeypatch):
     args = sb.argv("pac-sandbox-x-1", "abc123", workdir, ["--privileged", "pytest", "-q"])
     flags = args[: args.index("stub-image")]
     volumes = [flags[i + 1] for i, a in enumerate(flags) if a == "--volume"]
-    assert volumes == [f"/srv/pac/runs/abc123/repo:{workdir}:z"]
+    assert volumes == [f"/srv/pac/runs/abc123/repo:{workdir}:z,nosuid,nodev"]
     assert not any("podman.sock" in a or a == "--mount" or a.startswith("--mount") for a in flags)
     pairs = [flags[i: i + 2] for i in range(len(flags) - 1)]
     for flag in (["--network", "none"], ["--cap-drop", "ALL"], ["--security-opt", "no-new-privileges"],
                  ["--user", "2001:2000"], ["--cgroup-parent", "pac-agents.slice"], ["--umask", "0022"],
                  ["--workdir", workdir], ["--label", "pac.sandbox=1"], ["--label", "pac.run=abc123"],
-                 ["--pids-limit", "1024"], ["--memory", "4g"], ["--tmpfs", "/tmp:rw,size=2g,mode=1777"]):
+                 ["--pids-limit", "1024"], ["--memory", "4g"], ["--tmpfs", "/tmp:rw,size=2g,mode=1777"],
+                 ["--tmpfs", "/run/secrets:ro,size=4k,mode=0755"]):
         assert flag in pairs, flag
     assert "--read-only" in flags
     env = sorted(flags[i + 1] for i, a in enumerate(flags) if a == "--env")
     assert env == ["HOME=/tmp/home", "LANG=C.UTF-8", "PAC_SANDBOX=1", "PIP_INDEX_URL=http://mirror/simple", "TMPDIR=/tmp"]
     # The check's command is positional after the image: it can't become a podman flag.
-    assert args[args.index("stub-image") + 1:][-4:] == ["sh", "--privileged", "pytest", "-q"]
+    # Its namespaces are PAC's, whatever containers.conf says (ipcns=host would share /dev/shm).
+    for flag in (["--ipc", "private"], ["--pid", "private"], ["--uts", "private"], ["--cgroupns", "private"]):
+        assert flag in pairs, flag
+    # A check's container gets no credential: argv has no way to add one.
+    assert "--secret" not in args and not any(a.startswith("--secret") for a in args)
+    # No image entrypoint: /bin/sh runs the mount guard, given the checkout and where it comes
+    # from on the host, then execs the check.
+    assert ["--entrypoint", "/bin/sh"] in pairs
+    after = args[args.index("stub-image") + 1:]
+    assert after[0] == "-c" and after[1] == sandbox.MOUNT_GUARD
+    assert after[2:] == ["pac-sandbox", workdir, "/srv/pac/runs/abc123/repo", "--privileged", "pytest", "-q"]
     # The launcher's own environment for podman: how to reach it, nothing of PAC's.
     launcher = sb.launcher_env()
     assert launcher["CONTAINER_HOST"] == "unix:///run/podman/podman.sock" and "PAC_OPENPROJECT_API_KEY" not in launcher
@@ -120,7 +135,7 @@ def test_settings_from_routes(tmp_path):
 
     sb = sandbox.Sandbox.from_routes(load(
         "check_timeout: 600\nsandbox:\n  image: localhost/pac-stack/pac-agent:latest\n  runs_host_dir: /var/lib/pac-stack/pac/runs\n"
-        "  network: pac-sandbox\n  memory: 2G\n  pids: 512\n  podman: podman-remote\n  podman_args: ['--userns=keep-id']\n"
+        "  network: pac-sandbox\n  host_exposure_acknowledged: true\n  memory: 2G\n  pids: 512\n  podman: podman-remote\n  podman_args: ['--userns=keep-id']\n"
         "  environment: {PIP_INDEX_URL: http://m/simple}\n  concurrency: 2\n"))
     assert sb.image == "localhost/pac-stack/pac-agent:latest" and sb.runs_dir == "/var/lib/pac/runs"
     assert sb.runs_host_dir == "/var/lib/pac-stack/pac/runs" and sb.network == "pac-sandbox"
@@ -131,11 +146,35 @@ def test_settings_from_routes(tmp_path):
                      ("sandbox: {image: i, runs_host_dir: relative}\n", "absolute"),
                      ("sandbox: {image: i, runs_host_dir: /r, memory: lots}\n", "memory"),
                      ("sandbox: {image: i, runs_host_dir: /r, network: 'a b'}\n", "network"),
-                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['-v', '/:/host']}\n", "mounts"),
-                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['--volume=/:/host']}\n", "mounts"),
-                     ("sandbox: {image: i, runs_host_dir: /r, concurrency: 0}\n", "out of range")]:
+                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['-v', '/:/host']}\n", "may only be"),
+                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['--volume=/:/host']}\n", "may only be"),
+                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['-v/:/host']}\n", "may only be"),
+                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['--ipc=host']}\n", "may only be"),
+                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['--env', 'LD_PRELOAD=/x']}\n", "may only be"),
+                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['--privileged']}\n", "may only be"),
+                     ("sandbox: {image: i, runs_host_dir: /r, concurrency: 0}\n", "out of range"),
+                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['--entrypoint=/x']}\n", "may only be"),
+                     ("sandbox: {image: i, runs_host_dir: /r, podman_args: ['--tmpfs', '/run/secrets']}\n", "may only be"),
+                     ("sandbox: {image: i, runs_host_dir: /r, environment: {LD_PRELOAD: /x.so}}\n", "LD_PRELOAD"),
+                     ("sandbox: {image: i, runs_host_dir: /r, environment: {BASH_ENV: /x}}\n", "BASH_ENV"),
+                     ("sandbox: {image: i, runs_host_dir: /r, environment: {'A-B': x}}\n", "A-B"),
+                     ("sandbox: {image: i, runs_host_dir: /r, network: pac-sandbox}\n", "host_exposure_acknowledged"),
+                     ("sandbox: {image: i, runs_host_dir: /r, network: pac-sandbox, host_exposure_acknowledged: 'yes'}\n",
+                      "host_exposure_acknowledged")]:
         with pytest.raises(ValueError, match=msg):
             sandbox.Sandbox.from_routes(load(bad))
+
+
+def test_only_no_network_is_called_isolated(tmp_path):
+    """none is isolation; any other network is an exposure the operator acknowledged, and is
+    named so wherever the setting is reported."""
+    base = (Path(__file__).parent / "fixtures" / "routes.yaml").read_text()
+    path = tmp_path / "routes.yaml"
+    path.write_text(base + "sandbox: {image: i, runs_host_dir: /r}\n")
+    assert sandbox.Sandbox.from_routes(config.load_routes(path)).isolation() == "network none: no network (isolated)"
+    path.write_text(base + "sandbox: {image: i, runs_host_dir: /r, network: pac-sandbox, host_exposure_acknowledged: true}\n")
+    words = sandbox.Sandbox.from_routes(config.load_routes(path)).isolation()
+    assert "NOT isolated" in words and "acknowledged" in words
 
 
 def test_container_names():
@@ -334,3 +373,71 @@ def test_reap_tries_every_leftover_and_names_the_ones_it_could_not_remove(sb, ho
         sb.reap()
     assert "aaa" not in str(raised.value) and "ccc" not in str(raised.value)
     assert [c[-1] for c in calls(home) if c[0] == "rm"] == ["aaa"] + ["bbb"] * sandbox.REMOVE_ATTEMPTS + ["ccc"]
+
+
+# ---- the mount guard itself, against synthetic mount tables (no container) --------------------------
+W, H = "/var/lib/pac/runs/r1/repo", "/var/lib/pac-stack/pac/runs/r1/repo"
+CONTAINER = "/containers/overlay-containers/abc/userdata"
+GOOD = [  # what a check's container showed under rootless Podman 5.4 (docs/phase2-runtime-evaluation.md, E4)
+    "1 0 0:1 / / ro,relatime - overlay overlay rw", "2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw",
+    "3 1 0:3 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro", "4 1 0:4 / /run rw,nosuid,nodev - tmpfs tmpfs rw",
+    "5 1 0:5 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw", "6 1 0:6 / /dev rw,nosuid - tmpfs tmpfs rw",
+    "7 6 0:7 / /dev/mqueue rw,nosuid - mqueue mqueue rw", "8 1 0:8 / /var/tmp rw,nosuid,nodev - tmpfs tmpfs rw",
+    "9 6 0:9 / /dev/pts rw,nosuid - devpts devpts rw", "10 4 0:10 / /run/secrets ro,nosuid,nodev - tmpfs tmpfs ro",
+    f"11 4 0:11 {CONTAINER}/.containerenv /run/.containerenv ro,nosuid - tmpfs tmpfs rw",
+    f"12 1 0:11 {CONTAINER}/hosts /etc/hosts ro,nosuid - tmpfs tmpfs rw",
+    "13 6 0:12 / /dev/shm rw,nosuid,nodev,noexec - tmpfs shm rw",
+    "14 3 0:13 / /sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 rw",
+    f"15 1 253:4 {H} {W} rw,nosuid,nodev,relatime - xfs /dev/vda4 rw",
+    "16 6 0:14 /null /dev/null rw,nosuid,noexec - devtmpfs devtmpfs rw",
+    "17 2 0:15 / /proc/acpi ro,relatime - tmpfs tmpfs ro", "18 2 0:14 /null /proc/kcore ro,nosuid - devtmpfs devtmpfs rw",
+    "19 3 0:16 / /sys/firmware ro,relatime - tmpfs tmpfs ro", "20 2 0:2 /sys /proc/sys ro,nosuid - proc proc rw",
+]
+
+
+def run_guard(tmp_path, lines, secrets_files=()):
+    """The guard script, reading `lines` instead of its own mount table and a stand-in
+    /run/secrets: (exit code, stderr). The command it execs is `true`."""
+    table = tmp_path / "mountinfo"
+    table.write_text("\n".join(lines) + "\n")
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(exist_ok=True)
+    for name in secrets_files:
+        (secrets / name).write_text("x")
+    script = (sandbox.MOUNT_GUARD.replace("/proc/self/mountinfo", str(table))
+              .replace("for f in /run/secrets/* /run/secrets/.[!.]* /run/secrets/..?*",
+                       f"for f in {secrets}/* {secrets}/.[!.]* {secrets}/..?*"))
+    done = subprocess.run(["sh", "-c", script, "pac-sandbox", W, H, "true"], capture_output=True, text=True,
+                          env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")}, timeout=10)
+    return done.returncode, done.stderr
+
+
+def test_the_guard_accepts_the_mounts_podman_makes(tmp_path):
+    assert run_guard(tmp_path, GOOD) == (0, "")
+
+
+@pytest.mark.parametrize("line, why", [
+    ("30 1 0:30 / /etc/pki/x ro - xfs /dev/vda4 ro", "unexpected mount at /etc/pki/x"),
+    ("30 3 0:30 /pac-secrets /sys/kernel/x ro,nosuid,nodev - tmpfs tmpfs rw", "unexpected mount at /sys/kernel/x"),
+    ("30 3 0:30 / /sys/kernel/x ro,nosuid,nodev - tmpfs tmpfs rw", "unexpected mount at /sys/kernel/x"),
+    ("30 2 0:2 /pac /proc/sys ro,nosuid - proc proc rw", "/proc/sys is proc /pac"),
+    ("30 2 0:30 /secret /proc/acpi ro - tmpfs tmpfs ro", "/proc/acpi masks with tmpfs /secret"),
+    ("30 6 253:4 /null /dev/null rw,nosuid - xfs /dev/vda rw", "/dev/null is xfs"),
+    ("30 1 0:30 / /mnt shared:5 ro - tmpfs tmpfs ro", "not a private mount"),
+    (f"30 1 253:4 /elsewhere/r1/repo {W} rw,nosuid,nodev - xfs /dev/vda4 rw", "the checkout comes from"),
+    (f"30 1 253:4 {H} {W} rw,relatime - xfs /dev/vda4 rw", "is not mounted nosuid"),
+    ("30 4 0:30 /x /run/secrets ro,nosuid,nodev - tmpfs tmpfs ro", "not the empty tmpfs"),
+    ("30 1 0:30 / /a\\040b ro - tmpfs tmpfs ro", "escaped characters"),
+])
+def test_the_guard_refuses_what_it_does_not_expect(tmp_path, line, why):
+    """Each line is added to (or replaces the same mount point in) the good table."""
+    mount_point = line.split()[4]
+    lines = [g for g in GOOD if g.split()[4] != mount_point] + [line]
+    code, err = run_guard(tmp_path, lines)
+    assert code == 126 and why in err, err
+
+
+def test_the_guard_refuses_a_non_empty_secrets_dir_and_a_missing_checkout(tmp_path):
+    assert run_guard(tmp_path, GOOD, secrets_files=[".hidden"])[1].endswith("/run/secrets is not empty\n")
+    code, err = run_guard(tmp_path, [g for g in GOOD if W not in g])
+    assert code == 126 and "is not mounted" in err
