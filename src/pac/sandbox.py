@@ -226,6 +226,17 @@ class Sandbox:
     def launcher_env(self) -> dict[str, str]:
         return {k: os.environ[k] for k in LAUNCHER_ENV if k in os.environ}
 
+    @staticmethod
+    def secret_args(refs) -> list[str]:
+        """`podman run` flags that give an attempt its login's credentials (config.CredentialRef):
+        Podman reads each secret from its own store at container start and sets the variable.
+        The value never passes through PAC, its arguments or Temporal; a secret that is missing
+        stops the container from starting (podman exit 125). Not used by checks, which get none."""
+        out = []
+        for ref in refs:
+            out += ["--secret", f"{ref.secret},type=env,target={ref.env}"]
+        return out
+
     # ---- the podman command -------------------------------------------------------------------
     def argv(self, name: str, run_id: str, workdir: str, command: list[str]) -> list[str]:
         """`podman run` for one check. The command is positional after the image: nothing in

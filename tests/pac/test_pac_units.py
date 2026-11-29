@@ -376,3 +376,108 @@ def test_prompts_scope_the_tests_and_the_scratch():
                           findings="", prior_review="", checks_run="", context_map="", scout_tool_calls=40)
     assert "Never run the repository's whole test suite" in text and "$TMPDIR" in text
 
+
+
+def test_routes_environment_is_a_schema_of_non_secret_settings(tmp_path):
+    """routes.yaml `environment` goes into every run's Temporal history (runs.build_run_params). It
+    takes only the settings in config.ENVIRONMENT_SCHEMA, each a path, paths, a flag or a locale;
+    the values the deployer renders (ansible/roles/pac/templates/routes.yaml.j2) pass."""
+    import yaml
+
+    data = yaml.safe_load((Path(__file__).parent / "fixtures" / "routes.yaml").read_text())
+    path = tmp_path / "routes.yaml"
+    rendered = {"HOME": "/home/agent", "PATH": "/opt/pac-cli/bin:/usr/local/bin:/usr/bin:/bin",
+                "CODEX_HOME": "/home/agent/.codex", "CLAUDE_CONFIG_DIR": "/home/agent/.claude",
+                "DISABLE_AUTOUPDATER": "1", "LANG": "C.UTF-8", "TMPDIR": "/var/lib/pac/tmp",
+                "CLAUDE_CODE_TMPDIR": "/var/lib/pac/tmp"}
+    path.write_text(yaml.safe_dump({**data, "environment": rendered}))
+    assert config.load_routes(path).environment == rendered
+    for key, value, msg in [
+        ("ANTHROPIC_API_KEY", "x", "not a known setting"),       # not in the schema, whatever its value
+        ("CLAUDE_CODE_OAUTH_TOKEN", "x", "not a known setting"),
+        ("PIP_INDEX_URL", "https://mirror/simple", "not a known setting"),
+        ("HOME", "relative/home", "must be a path"),
+        ("HOME", "/home/../etc", "must be a path"),
+        ("PATH", "/usr/bin:$(curl x)", "must be a paths"),
+        ("PATH", "/opt/x/..:/usr/bin", "must be a paths"),
+        ("DISABLE_AUTOUPDATER", "yes", "must be a flag"),
+        ("LANG", "C.UTF-8; rm", "must be a locale"),
+        ("TMPDIR", "/tmp/sk-ant-oat01-dummy", "must be a path"),  # shaped like a token: refused anyway
+    ]:
+        path.write_text(yaml.safe_dump({**data, "environment": {**rendered, key: value}}))
+        with pytest.raises(ValueError, match=msg):
+            config.load_routes(path)
+
+
+def test_credentials_are_references_resolved_by_the_launcher(tmp_path):
+    """A login's credential is configured as a reference, never a value: the Podman secret named
+    after that login, the variable it becomes, and the apps whose attempts may receive it. Only
+    attempt and login containers get one, only for a listed app; checks never. References stay
+    on the launcher's host: a run's parameters (Temporal history) don't carry them."""
+    import dataclasses
+
+    import yaml
+
+    from pac import runs, sandbox
+
+    fixture = (Path(__file__).parent / "fixtures" / "routes.yaml").read_text()
+    data = yaml.safe_load(fixture)
+    ref = {"secret": "pac-account-claude-a", "env": "CLAUDE_CODE_OAUTH_TOKEN", "apps": ["app"]}
+    data["routes"]["claude/a"]["credentials"] = [ref]
+    path = tmp_path / "routes.yaml"
+    path.write_text(yaml.safe_dump(data))
+    routes = config.load_routes(path)
+    expected = (config.CredentialRef("pac-account-claude-a", "CLAUDE_CODE_OAUTH_TOKEN", ("app",)),)
+    assert routes.credentials == {"claude/a": expected}
+    assert routes.credentials_for("claude/a/standard", "app", "attempt") == expected
+    assert routes.credentials_for("claude/a/fable", "app", "login") == expected
+    assert routes.credentials_for("codex/a/default", "app", "attempt") == ()  # no credential configured
+    for args, why in [(("claude/a/standard", "app", "check"), "never receives"),
+                      (("claude/a/standard", "other-app", "attempt"), "may not receive pac-account-claude-a"),
+                      (("claude/b/standard", "app", "attempt"), "unknown route")]:
+        with pytest.raises(PermissionError, match=why):
+            routes.credentials_for(*args)
+    assert sandbox.Sandbox.secret_args(expected) == [
+        "--secret", "pac-account-claude-a,type=env,target=CLAUDE_CODE_OAUTH_TOKEN"]
+    app = config.App(name="app", mirror="/m", remote="http://g/a.git", forge_api="http://g/api/v1", forge_owner="o",
+                     forge_repo="a", agents={"implementer": ["claude:claude-opus-5-5"], "reviewer": ["codex:gpt-6-luna"]})
+    params = runs.build_run_params(routes, app, 1, by_hand=True)
+    assert "pac-account" not in json.dumps(dataclasses.asdict(params))
+    for login, item, msg in [
+        ("claude/a", {**ref, "env": "ANTHROPIC_API_KEY"}, "no credential as ANTHROPIC_API_KEY"),
+        ("codex/a", {**ref, "secret": "pac-account-codex-a", "env": "OPENAI_API_KEY"}, "no credential as OPENAI_API_KEY"),
+        ("agy/a", {**ref, "secret": "pac-account-agy-a", "env": "GEMINI_API_KEY"}, "no credential as GEMINI_API_KEY"),
+        ("claude/a", {**ref, "value": "x"}, "never a value"),
+        ("claude/a", {"secret": ref["secret"], "env": ref["env"]}, "never a value"),           # apps missing
+        ("claude/a", {**ref, "apps": "app"}, "list of app names"),
+        ("claude/a", {**ref, "secret": "pac-account-claude-b"}, "not this login's"),          # another login's
+        ("claude/a", {**ref, "secret": "pac-gitea_publisher_credentials"}, "not this login's"),  # any other secret
+    ]:
+        bad = yaml.safe_load(fixture)
+        bad["routes"][login]["credentials"] = [item]
+        path.write_text(yaml.safe_dump(bad))
+        with pytest.raises(ValueError, match=msg):
+            config.load_routes(path)
+    # Names that normalisation would have collapsed together are refused instead.
+    for account in ("team--a", "Team-A", "-ab", "a_b", "a.b"):
+        bad = yaml.safe_load(fixture)
+        bad["routes"][f"claude/{account}"] = {"cli": "claude", "pools": {"p": {"models": ["claude-opus-5-5"]}},
+                                              "credentials": [{**ref, "secret": f"pac-account-claude-{account}"}]}
+        path.write_text(yaml.safe_dump(bad))
+        with pytest.raises(ValueError, match="lower-case letters"):
+            config.load_routes(path)
+    # An entry whose `cli:` differs from its key is stored as the pools see it, and found.
+    aliased = yaml.safe_load(fixture)
+    aliased["routes"]["alias/work"] = {"cli": "claude", "pools": {"p": {"models": ["claude-opus-5-5"]}},
+                                       "credentials": [{**ref, "secret": "pac-account-claude-work", "apps": ["app3"]}]}
+    path.write_text(yaml.safe_dump(aliased))
+    routes = config.load_routes(path)
+    assert [r.secret for r in routes.credentials_for("alias/work/p", "app3", "attempt")] == ["pac-account-claude-work"]
+    with pytest.raises(PermissionError):
+        routes.credentials_for("alias/work/p", "app", "attempt")
+    # Two entries for the same login (claude/work and alias/work with cli: claude) are refused.
+    aliased["routes"]["claude/work"] = {"cli": "claude", "pools": {"q": {"models": ["claude-opus-5-5"]}},
+                                        "credentials": [{**ref, "secret": "pac-account-claude-work"}]}
+    path.write_text(yaml.safe_dump(aliased))
+    with pytest.raises(ValueError, match="configured twice"):
+        config.load_routes(path)

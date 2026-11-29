@@ -160,6 +160,30 @@ def test_the_guard_checks_the_checkouts_source_and_options(runs, change, refusal
     assert refusal in done.stderr and not marker.exists(), done.stderr
 
 
+def test_a_credential_reference_is_resolved_by_podman_not_by_pac():
+    """config.CredentialRef -> Sandbox.secret_args: Podman reads the secret from its own store at
+    container start. The value is in the container's environment as the target variable and
+    nowhere in the arguments PAC builds; a reference to a secret that isn't there stops the
+    container before anything runs. A dummy secret, removed afterwards."""
+    from pac.config import CredentialRef
+
+    name = f"pac-account-test-{uuid.uuid4().hex[:8]}"
+    value = f"DUMMY-TOKEN-{uuid.uuid4().hex}"
+    made = subprocess.run(["podman", "secret", "create", name, "-"], input=value, capture_output=True, text=True,
+                          check=False)
+    assert made.returncode == 0, made.stderr
+    try:
+        args = sandbox.Sandbox.secret_args([CredentialRef(name, "CLAUDE_CODE_OAUTH_TOKEN", ("app",))])
+        assert value not in " ".join(args)
+        got = podman("run", "--rm", "--network", "none", *args, IMAGE, "sh", "-c", 'printf %s "$CLAUDE_CODE_OAUTH_TOKEN"')
+        assert got.returncode == 0 and got.stdout == value, got.stderr
+        missing = sandbox.Sandbox.secret_args([CredentialRef(name + "-gone", "CLAUDE_CODE_OAUTH_TOKEN", ("app",))])
+        gone = podman("run", "--rm", "--network", "none", *missing, IMAGE, "true")
+        assert gone.returncode == sandbox.EXIT_PODMAN, gone.stdout + gone.stderr
+    finally:
+        podman("secret", "rm", name)
+
+
 def test_no_network_reaches_no_listener_of_the_host(runs):
     """A server on every address of the host (0.0.0.0) answers the host itself, and not a check
     with no network: not on the host's address, nor on the names and addresses Podman gives
