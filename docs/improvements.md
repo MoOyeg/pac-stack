@@ -5,10 +5,213 @@ account-aware routing, and Tekton evidence handling. The next improvements shoul
 strengthen execution isolation, then make repository management explicit, and finally
 allow approved repairs to continue an existing pull request.
 
-This plan is based on the repository review dated 2026-11-23, rechecked against the code on
-2026-11-24. The Phase 1 and Phase 2 findings are confirmed from the code paths named below,
-not from a demonstrated exploit. Recheck them against the current revision before
-implementation. All phases are proposed work.
+This plan began with the repository review dated 2026-11-23.
+
+**Status on 2026-11-28, branch `phase1-check-sandbox`:**
+
+- **Phase 1** is implemented and validated on a deployment host. It is **not complete**:
+  network isolation is still open, and the 2026-11-28 closeout changes have not yet run on a
+  deployment host.
+- **Next:** code review of the branch, then [vm-validation.md](vm-validation.md). Scope is
+  frozen. Blockers are separated in the table below.
+- **Phase 2's runtime evaluation gate** is decided provisionally (owner review,
+  2026-11-28): PAC's Podman launcher is the Phase 2 runtime, and OpenShell v0.1.10 is not
+  selected on current evidence. The tightened design is in
+  [phase2-runtime-evaluation.md](phase2-runtime-evaluation.md). Phase 2 work so far is
+  limited to prerequisites that do not depend on the account layout (Phase 1 closeout, part
+  2). Migration waits for the current layout.
+- **Phases 3–5** remain proposed.
+- Historical findings below describe the baseline, not necessarily the current branch.
+  Nothing has been published or pushed.
+
+### What blocks what, 2026-11-29
+
+Scope is frozen for review. Each open item has one blocker; none blocks everything.
+
+| Open item | Blocked by | Not blocked by |
+|---|---|---|
+| Code review of the changes on this branch | nothing | — |
+| Phase 1: mount guard and `/run/secrets` under root Podman and SELinux | **the disposable VM** ([vm-validation.md](vm-validation.md), stage 1), then the deployment host | accounts, authorization |
+| Phase 1: network criterion (host blocked from the sandbox network) | **the VM** (stage 2.3), then the deployment host | accounts, authorization |
+| Phase 1: a full work-item run with signed-in CLIs | **disposable accounts** and the VM (stage 3) | account *layout*, authorization |
+| Phase 2: egress proxy choice and attempt network | **the VM** (stage 2) | accounts, authorization |
+| Phase 2: Temporal access control (implementation) | **the authorization decision**, and attempts running outside the pool workers (no process that runs agent commands may hold a Temporal credential) | accounts; the VM only for acceptance |
+| Phase 2: attempt launcher, generic parts (rw/ro mounts, a guard per attempt) | nothing for local work; the VM for acceptance | accounts (except the account mount itself), authorization |
+| Phase 2: per-account storage, login, migration, credentials delivered to attempts | **the account details** | authorization |
+| Phase 2: login validation per mode | the account work, and disposable accounts | — |
+
+### Status sources, 2026-11-28
+
+The review annotations below were written against `46bee9c`. Two later events changed what
+they say:
+
+- Commit `e64737b` committed `tools/validate-sandbox-host.sh` and reported a deployment-host
+  run (below).
+- The Phase 1 closeout session followed.
+
+Which evidence is which:
+
+| Claim | Source | Rerun in the closeout session? |
+|---|---|---|
+| Deployment-host validation: 41 checks passed on a Fedora 45 VM with root Podman and SELinux; the `pac-sandbox` SELinux fix | reported in `e64737b` and in [Deployment-host validation](#deployment-host-validation-2026-11-28) | **no**: no deployment-host access in that session |
+| "Deployment was attempted but stopped… `inventory/` was absent", "untracked `validate-sandbox-host.sh`" (the annotations below) | the `46bee9c` review, before `e64737b` | superseded: the script is committed, and a host run is reported |
+| Baseline suite at `e64737b`: **305 passed, 1 skipped** (playwright absent); the rootless Podman integration tests ran, not skipped | run in the closeout session: RHEL 9.6, Podman 5.4.0 rootless, SELinux enforcing | **yes** |
+| After the closeout changes: **307 passed, 1 skipped** | run in the closeout session | **yes** |
+| mounts.conf exposure in checks and agents, and its fix; network probes | [Phase 1 closeout](#phase-1-closeout-2026-11-28) | **yes**, with real containers |
+
+## Review annotations, 2026-11-28
+
+These are recommendations, not additional implemented features. Keep the branch and this
+review private until affected deployments are patched and verified, as agreed. The
+deployment and suite statements in the `46bee9c` version of this paragraph are superseded by
+the table above.
+
+### Current design compared with the plan
+
+| Area | Present in the branch | Remaining work / suggestion |
+|---|---|---|
+| Phase 1 | Per-check containers, trusted Git metadata, scope checks, cleanup handling, legacy verification fails closed | Keep the existing deployment and network gates; `none` remains the supported network choice |
+| Phase 2 | Routes identify CLI/account/pool; agent queues and capacity limits exist | Shared account home and broad run mounts remain; implement per-attempt isolation and selected-account credentials |
+| Phase 3 | App contracts, configuration parsing, route health and inventory query | Repository validation/status commands and their evidence model remain proposed |
+| Phase 4 | Ansible owns deployment configuration; obsolete agent units are removed | Add provenance/drift reporting; include Router inventory convergence, without introducing another desired-state engine |
+| Phase 5 | Submission records and normal publish/review flow | Explicit repair authorization, expected-head checks and duplicate handling remain proposed |
+| Route operation | Authenticated custom Routes panel/API; Temporal Updates for pause/cooldown/resume and admission | Add a documented standard-tool path and safe add/retire lifecycle; pausing does not cancel admitted attempts |
+
+### Credential handling: extend Phases 1 and 2
+
+Already present: OpenBao or root-only local secret storage, Podman secret injection,
+separate Gitea reader/publisher/CI identities, hashed Routes-panel access tokens, and a
+check worker without tracker/publisher secrets. Evidence: `docs/configuration.md`,
+`ansible/roles/openbao/tasks/main.yml`, the PAC container templates, and
+`src/pac/control_api.py`. Keep these mechanisms; another secret store is not needed.
+
+Suggested additions, in priority order:
+
+1. **Protect the orchestration boundary as well as the secret files.** The agent workers
+   still share `pac-stack.network` with Temporal, and `Client.connect` currently supplies
+   neither TLS nor authentication. Binding the host's gRPC port to loopback does not
+   restrict container-to-container access. Phase 2 must keep agent-controlled commands
+   away from Temporal and the queue-worker process. Configure authenticated, authorized
+   Temporal access for workers/operators and test rejection of unauthorized updates and
+   task polling. The Routes API checks identity, but direct Router updates accept an
+   `actor` field from their caller; that field alone is not authentication. Temporal's
+   self-hosted security configuration supports TLS and authorization; leaving the
+   Authorizer unconfigured permits API access. [Temporal security](https://docs.temporal.io/self-hosted-guide/security)
+2. **Keep credentials out of workflow history.** `runs.build_run_params` copies
+   `routes.environment` into workflow parameters and onward to attempts. Treat it as
+   non-secret configuration only; pass credential references and resolve them in the
+   authorized worker. Audit activity inputs/results, errors, command output, attachments,
+   memo and search attributes with dummy secrets. For sensitive work-item/source content,
+   evaluate a PayloadCodec and key rotation across retained histories; the default data
+   conversion does not encrypt payloads. Do not assume it protects logs or search
+   attributes. [Temporal data handling](https://docs.temporal.io/develop/python/data-handling)
+3. **Finish selected-account storage and lifecycle.** Phase 2 already owns this. Specify
+   account provisioning, interactive login/refresh, revocation, backup and removal;
+   expose only that account's required login files to its attempt. Selected credentials
+   remain accessible to that CLI, so minimize their provider privileges and lifetime.
+   Removing a route must not silently erase a login still used by another pool.
+4. **Make rotation and recovery verifiable.** Document each credential's issuer, readers,
+   scope, expiry, rotation/restart behavior and revocation test. The tracker key is an
+   environment secret today; consider file delivery to reduce incidental inheritance,
+   while retaining process isolation. OpenBao's local unseal key/root token and automatic
+   unseal are already documented convenience tradeoffs: decide production custody and
+   audit policy explicitly. Test that old tokens fail after rotation.
+5. **Close remaining mount exceptions.** Disable or constrain Podman's inherited default
+   secret mounts for untrusted containers; the documented `mounts.conf` exception cannot
+   satisfy a strict claim that a check sees no host credentials. Treat the sandbox
+   launcher's Podman socket as privileged access even though it has no application tokens.
+   *Closeout, 2026-11-28:* `/run/secrets` is now masked in checks and agent containers.
+   The exposure was reproduced (the RHEL entitlement private key) and the fix tested; see
+   [Phase 1 closeout](#phase-1-closeout-2026-11-28). The socket point stands.
+
+### Routes without a custom management client: extend Phases 2–4
+
+Interpret the requirement as ordinary users using a browser or standard CLI, with PAC
+retaining its domain policy. No off-the-shelf project knows PAC's independent-review,
+account/quota or admission rules; thin playbooks and existing workflow handlers are still
+needed. Avoid a second custom UI or configuration database.
+
+| Operation | Reuse | Missing behavior to specify |
+|---|---|---|
+| Add/change | Edit `pac_routes` in a private Git inventory using a standard editor or Gitea web editor; run Ansible | Validate models, account login, reviewer independence and capacity; synchronize Router inventory and confirm readiness before admitting work |
+| Pause/resume | Existing `set_availability` Update; standard Temporal CLI for trusted administrators | Publish validated JSON examples with command ID/revision; preserve authenticated attribution; pause blocks future admission, not already admitted work |
+| Stop immediately | Existing work-item stop/cancellation mechanisms | Identify attempts on the selected route, request cancellation and confirm descendants are gone; do not equate stopping a worker with stopping a workflow |
+| Retire/remove | Pause, drain, then remove the inventory entry and deploy; Ansible already stops/removes obsolete agent units | Prove zero active attempts before deletion, handle queued work and in-flight route snapshots, retain audit history and revoke unused credentials separately |
+
+**Concrete correctness gap before making this self-service:**
+`src/pac/worker.py:_sync_inventory` synchronizes only if Router inventory is `None`.
+A Router carrying nonempty inventory through Continue-As-New will not receive changed
+routes merely because the worker restarts. Synchronize a validated configuration revision
+at startup and compare revisions thereafter; expose desired/applied revisions and fail
+readiness on mismatch. Test add, change and removal against an already-running Router,
+including restart, Continue-As-New and stale workers. Prevent an older worker from
+overwriting a newer inventory revision. Existing runs also carry candidate lists in
+their parameters: define whether newly added routes apply only to new runs or require
+an explicit refresh, while removed routes must be denied at admission.
+
+**Standard CLI path:** Temporal provides `workflow query`, `workflow signal` and
+`workflow update execute`, including JSON input files and acknowledged results. Use them
+for trusted administrative access to existing handlers; do not expose unrestricted
+Temporal access to ordinary route operators as a shortcut around API authorization.
+Document recovery from revision conflict and an unknown result using the same command
+ID. [Temporal CLI](https://docs.temporal.io/cli/command-reference/workflow)
+
+**Optional browser path: AWX.** If editing inventory and running Ansible is too technical,
+evaluate AWX job templates and surveys for validated forms that run the existing
+playbooks. AWX supports survey inputs and delegated job execution; PAC-specific validation
+and durable inventory updates still need playbooks. Persist desired routes in the private
+inventory rather than leaving one-off survey overrides that the next deployment loses.
+Offer narrow add/change, pause/resume, and drain/remove jobs; keep arbitrary extra variables,
+shell commands and deployment credentials away from routine operators. AWX adds a service
+to operate, so start with Git plus Ansible unless browser delegation justifies it. Do not
+install it as part of this review. [AWX job templates and surveys](https://docs.ansible.com/projects/awx/en/24.6.1/userguide/job_templates.html)
+
+Acceptance additions: a user can add, pause, resume and retire a route through the chosen
+standard tools; duplicate requests are harmless; concurrent edits fail with a useful
+conflict; the audit identifies the authenticated actor; removing an account used by an
+active pool is refused; retirement cannot strand admitted work. Route removal must not
+rely on the current immediate stop/remove Ansible task as a substitute for draining.
+
+### Temporal: reuse existing capabilities before adding infrastructure
+
+The repository pins server `1.32.1`, UI `2.57.0` and Python SDK `1.34.0`; these are configured
+versions, not observations of a running deployment. Verify feature/API support against
+those exact versions before implementation. Current documentation is linked below; it
+does not establish what is enabled on the target host.
+
+| Problem | Already used | Suggested next step |
+|---|---|---|
+| Acknowledged route changes | Updates, validators, revisions, command deduplication, audit outbox | Preserve these; a standard client can call them. Validators enforce policy, not caller identity |
+| Growing Router history | Continue-As-New and `all_handlers_finished` | Retain carried controls and dedup state; test updates during rollover and failed audit writes |
+| Intake recurrence | Temporal Schedule with overlap `SKIP` | Document pause/resume via standard Schedule tooling. Pausing intake does not stop existing runs |
+| Cancellation and stuck checks | Activity heartbeats, deadlines, container cleanup | Test end-to-end workflow cancellation and worker death; distinguish cooperative cancellation from termination, which cannot be relied on to run cleanup |
+| Safer deployment | Workflow patch markers | Evaluate Worker Deployment Versioning with immutable image/build IDs, pinned runs and a drain procedure; keep replay tests for compatible upgrades |
+| Route diagnostics | Queries, memo/current details, search attributes | Use Temporal visibility for queue delay and worker availability; combine with provider health rather than building another scheduler |
+| Repair publication | Durable workflow/activity orchestration | Retain Phase 5's explicit authorization, idempotency and expected-SHA push; retries/reset do not undo external pushes or authorize repairs |
+
+Updates can validate requests and return results; handlers must finish before
+Continue-As-New. The Router already follows this pattern. Keep application command
+deduplication across run boundaries rather than assuming Update IDs alone cover every
+retry. [Python message passing](https://docs.temporal.io/develop/python/workflows/message-passing)
+
+Worker Versioning can separate new runs from those pinned to older code. It would improve
+rollout/rollback clarity, but needs concurrently available versions and compatible activity
+routing. It does not make vulnerable old workers safe: retain fail-closed verification
+and an explicit security-upgrade procedure. Current guidance describes versioned workers
+and retaining capacity for pinned workflows. [Worker deployment guidance](https://docs.temporal.io/best-practices/worker)
+
+Do not use task-queue routing as a credential boundary, or replace provider account quota
+and independent-review policy with Temporal worker version routing. Temporal's workflow
+SDK sandbox is also not a security boundary for repository commands; the Podman isolation
+work remains necessary. Adding redundant workers is a later availability project: PAC
+currently uses host-local checkouts and startup sandbox reaping, which must be made safe
+for multiple workers before scaling out.
+
+Suggested order: finish private deployment validation; secure Temporal access and isolate
+agent/account credentials in Phase 2; fix inventory convergence and define route retirement;
+deliver standard-tool operations (AWX only if needed); then add Phase 3 diagnostics and
+Phase 4 provenance, followed by versioned deployment work and Phase 5 repair. This review
+does not authorize deployment, publication, or installation of another service.
 
 ## Scope and priorities
 
@@ -33,7 +236,7 @@ of implementation.
 
 ## Phase 1 Isolate verification
 
-`src/pac/activities.py:run_verify` runs on the control task queue and calls
+Historical baseline before this branch: `src/pac/activities.py:run_verify` ran on the control task queue and called
 `src/pac/verify.py:run_checks` with the control worker's entire environment, so the
 OpenProject API key (`PAC_OPENPROJECT_API_KEY`) is present in every check's environment.
 The Gitea publisher credentials file is mounted at mode 0400 for uid 2000, and the checks
@@ -84,7 +287,15 @@ Phase 1 is complete only when all of these hold:
       Evidence: "Deployment-host validation, 2026-11-28" below.
 - [ ] **The network**: `pac_sandbox_network` stays `none`. `isolated` counts only once the
       host's addresses are blocked from the `pac-sandbox` subnet and that is tested against
-      the deployment host's firewall.
+      the deployment host's firewall. The deploy now refuses `isolated` unless the operator
+      sets `pac_sandbox_network_accept_host_exposure: true`.
+- [ ] **No host default mounts, on the deployment host**: the `/run/secrets` mask in checks
+      and agents, and the checks' mount guard, are implemented and tested with rootless
+      Podman (closeout below). They still need a run of the updated
+      `tools/validate-sandbox-host.sh` with root Podman, `podman-remote` and SELinux: on a
+      disposable VM first, then on the deployment host. Until then, nobody has seen whether
+      root Podman adds a mount point the guard doesn't expect; if it does, every check fails
+      closed.
 - [x] **No checks in the control worker**, for any run: runs on the old verify branch fail
       verify without running checks (below), whether or not they were drained.
 
@@ -107,8 +318,8 @@ sandbox network uses `isolate=strict`, which does.
 
 | Criterion | Evidence |
 |---|---|
-| No tracker/publisher secrets from environment, filesystem or another process | `tests/pac/test_pac_sandbox_integration.py::test_a_check_sees_its_checkout_and_nothing_of_the_launcher`: sentinel key in the launcher's environment, a sibling run's file, a credentials file beside the runs, `/run/secrets`, pid 1 of the container is the check itself |
-| No access to Temporal, OpenProject, Gitea or other private services | `test_no_network_by_default` (loopback only); `test_the_isolated_network_reaches_no_other_network` (a host on another Podman network answers from its own network and never from the sandbox network); the host's published ports stay reachable with `pac_sandbox_network: isolated`, documented in configuration.md as an open exception |
+| No tracker/publisher secrets from environment, filesystem or another process | `tests/pac/test_pac_sandbox_integration.py::test_a_check_sees_its_checkout_and_nothing_of_the_launcher`: sentinel key in the launcher's environment, a sibling run's file, a credentials file beside the runs, pid 1 of the container is the check itself; `::test_the_hosts_default_mounts_are_not_in_a_check`: `/run/secrets` empty and read-only although a plain container on the same host gets the entitlement key (closeout) |
+| No access to Temporal, OpenProject, Gitea or other private services | `test_no_network_by_default` (loopback only); `test_no_network_reaches_no_listener_of_the_host` (a listener on the host's `0.0.0.0` does not answer at loopback, the host's addresses, `host.containers.internal` or `169.254.1.2`; closeout); `test_the_isolated_network_reaches_no_other_network` (a host on another Podman network answers from its own network and never from the sandbox network); the host's published ports stay reachable with `pac_sandbox_network: isolated`, documented in configuration.md as an open exception |
 | Scope violations stop execution before checks; changed paths revalidated after | `tests/pac/test_pac_workflow.py::test_a_change_outside_scope_skips_the_checks_and_goes_back_to_the_implementer`, `::test_a_check_that_changes_paths_outside_scope_fails_verification`, `::test_checks_run_in_the_sandbox_between_two_scope_checks` |
 | Exit codes, output tails, timeouts, cancellation available to the workflow | `test_pac_sandbox.py` (stand-in podman) and `test_pac_sandbox_integration.py::test_exit_codes_and_output_come_back`, `::test_timeout_removes_the_container`, `::test_cancellation_removes_the_container` |
 | Timeout and cancellation terminate descendants and clean up without masking the original failure; umask 022 | the same two tests check the container is gone; `test_reap_removes_leftover_sandboxes`; `test_writes_land_in_the_checkout_with_the_conventional_umask`; with a stand-in Podman that fails or hangs on `rm`, `test_pac_sandbox.py::test_cancellation_survives_a_failed_removal`, `::test_cancellation_survives_a_removal_that_hangs` (the cancellation is raised, the failed removal noted on it, the client process gone), `::test_a_timeout_whose_container_stays_is_an_error_not_a_result`, `::test_a_finished_check_whose_container_stays_is_an_error`, `::test_reap_tries_every_leftover_and_names_the_ones_it_could_not_remove` |
@@ -141,9 +352,10 @@ the previous revision; the role does not remove `pac-sandbox.container` and
 systemd; a run that already took the `isolated-verify` branch must finish on the new code
 first (Temporal's rule for patches).
 
-Known limitations: Podman's `mounts.conf` still puts the host's default mounts (on RHEL, the
-subscription certificates) in `/run/secrets` of every container, as it does for the agent
-containers; the checkout itself is not size-bounded (as before); the network choice is
+Known limitations: a `mounts.conf` entry aimed at a path other than `/run/secrets` still
+reaches checks and agents. The default `/run/secrets` one no longer does (closeout, below),
+and the host script reports any other entry. The checkout itself is not size-bounded (as
+before); the network choice is
 host-wide, not per repository; the sandbox worker is root-equivalent through the socket.
 Checks have no git repository: the checkout's metadata is not mounted into their container
 (before, the check user could not use it either: git refused it as owned by another user).
@@ -252,7 +464,265 @@ names no commit fail the commit before anything is pushed
 someone other than the control worker owns is likewise refused, not adopted
 (`::test_a_checkout_from_before_whose_git_someone_else_owns_is_refused`).
 
+### Phase 1 closeout, 2026-11-28
+
+This session checked the two remaining gaps against the implementation, with real rootless
+Podman containers (RHEL 9.6, Podman 5.4.0, SELinux enforcing). No deployment host was used.
+
+**1. Inherited `mounts.conf` credentials: confirmed, fixed locally.**
+
+- *Finding.* `/usr/share/containers/mounts.conf` (`/usr/share/rhel/secrets:/run/secrets`)
+  gave every check container, and every agent container, the host's entitlement certificate
+  **and its private key**, plus `rhsm/` and `redhat.repo`. The integration test had
+  tolerated this.
+- *Fix.*
+  - `pac.sandbox` now adds `--tmpfs /run/secrets:ro,size=4k,mode=0755`. Podman skips a
+    default mount whose destination the container already mounts, so the directory is
+    empty and a check cannot plant anything in it.
+  - `pac-agent.container.j2` gets the same mask (`Tmpfs=`), since agents run
+    agent-controlled commands. Podman's Quadlet generator renders it to that `--tmpfs`
+    (dry run).
+  - The control worker is unchanged: its Podman secret is mounted under `/run/secrets`.
+- *Evidence.*
+  - `test_the_hosts_default_mounts_are_not_in_a_check` fails against the previous launcher,
+    listing 14 entries including `etc-pki-entitlement/…-key.pem`. It passes with the fix. Its
+    control shows what a plain container gets on the same host.
+  - `tools/validate-sandbox-host.sh` now also checks that a check's and an agent's
+    `/run/secrets` are empty, and flags any `mounts.conf` entry aimed elsewhere. That part
+    has **not run on the deployment host** (criterion above).
+
+**2. Network isolation: still open; the supported default is verified, and `isolated` is now
+refused by the deploy.**
+
+- `none`: a listener on the host's `0.0.0.0` does not answer a check at loopback, the host's
+  addresses, `host.containers.internal` or `169.254.1.2`
+  (`test_no_network_reaches_no_listener_of_the_host`). This is regression coverage: `none`
+  was already correct.
+- `isolated`: with rootless Podman, a container on an `isolate=strict` network *did* reach
+  that listener, through `host.containers.internal` and `169.254.1.2`. This is the same class
+  of exposure documented for root Podman's gateway address. It confirms `isolated` must not
+  count as isolation until the host is blocked and that block is tested on the deployment
+  host.
+- The pac role now asserts `pac_sandbox_network` is `none`, or `isolated` together with
+  `pac_sandbox_network_accept_host_exposure: true`. Before, the documented "not ready" state
+  was not enforced. Checked with a local Ansible 2.14 render of the assert in three cases:
+  `none` passes, `isolated` fails with the message, and `isolated` with the acceptance flag
+  passes.
+
+**Rollback:** deploy the previous revision. The mask and the assert are removed with it;
+nothing is migrated.
+
+**Replay:** no workflow or activity interface changed.
+
+**Still open for Phase 1** (deployment-dependent):
+
+- the network criterion;
+- a deployment-host run of the updated validation script;
+- a full work-item run with signed-in CLIs (as before).
+
+### Phase 1 closeout, part 2, and Phase 2 prerequisites, 2026-11-28
+
+Done after the owner's review of the gate. None of it depends on the account layout.
+
+1. **Every inherited mount, not only `/run/secrets`.**
+   - A `mounts.conf` entry can name any destination, and a mask can only cover a path known
+     in advance. So the check container's first process (`src/pac/sandbox_guard.sh`) now
+     reads its own mount table, and refuses to run the check (exit 126, "refused to run the
+     check") unless every mount matches PAC's expectation by destination, filesystem type,
+     source root, options and private propagation.
+   - The guard uses shell builtins only, and runs as `--entrypoint /bin/sh`, so no image
+     entrypoint and nothing on `PATH` runs first.
+   - The checkout is now mounted `nosuid,nodev`.
+   - `sandbox.environment` may not set dynamic-loader or shell-startup variables, and
+     `podman_args` is an allowlist (`--userns=keep-id` only), and the launcher states the
+     container's IPC, PID, UTS and cgroup namespaces itself.
+   - Real-container tests: an extra volume, a checkout from another source, a checkout
+     without `nosuid,nodev`, and an `rslave` checkout each stop the check before it runs.
+   - The host script now reads a `default_mounts_file` override, and warns that any entry
+     outside `/run/secrets` makes every check fail closed.
+   - **Not yet seen under root Podman with SELinux** (criterion above).
+2. **Acknowledged exposure, kept apart from isolation, in PAC itself.**
+   - `Sandbox.from_routes` refuses any network but `none` unless `routes.yaml` has
+     `host_exposure_acknowledged: true`, which the deployer renders from
+     `pac_sandbox_network_accept_host_exposure`.
+   - The sandbox worker logs either "no network (isolated)" or "NOT isolated … exposure
+     acknowledged".
+3. **Configuration in history: an explicit non-secret schema; credentials by reference.**
+   - `routes.yaml` `environment` is copied into every run's parameters. It now accepts only
+     the settings in `config.ENVIRONMENT_SCHEMA` (paths, a path list, a locale, a flag) and
+     refuses anything else.
+   - A credential can be configured only as a `CredentialRef`: a Podman secret name and the
+     variable it becomes. Podman resolves it at container start (`Sandbox.secret_args`), so
+     PAC never reads it, and it never enters a run's parameters.
+   - Targets that would change a login's billing mode are refused.
+   - Authorization: the secret name must be the login's own (`pac-account-<cli>-<account>`).
+     Only apps on the credential's `apps` list may receive it, and only attempt and login
+     containers; checks never (`Routes.credentials_for`).
+   - Tested with a real Podman secret. Not yet used by attempts. The value is readable inside
+     the container that receives it: an acknowledged exposure.
+   - This covers configuration, not content: work-item text and agent or check output reach
+     history as written.
+4. **Egress destination enforcement for the future per-attempt proxy** (`pac.egress`, 39
+   tests on real loopback sockets, including the fail-closed cases: missing or uninspectable
+   server names, malformed and oversized requests, timeouts, slow DNS and the connection
+   limit). Squid is to be evaluated on the VM before PAC commits to maintaining its own. It allows allowlisted names on 443 only, resolves once,
+   requires global addresses that aren't the host's, connects only to the vetted address, and
+   requires a matching TLS server name. It does not decrypt, and claims nothing about what is
+   inside TLS.
+5. **The Temporal authorization matrix** (`tools/temporal-authz-matrix.py`, against the pinned
+   1.32.1 image). Results and the deployment options are in
+   [phase2-runtime-evaluation.md](phase2-runtime-evaluation.md#temporal-authentication-and-authorization).
+   No authorization option is chosen.
+
+**Replay:** no workflow or activity signature changed.
+
+**Rollback:** deploy the previous revision.
+
 ## Phase 2 Isolate attempts and enforce review permissions
+
+### Runtime evaluation gate result, 2026-11-28 (decided provisionally: Podman)
+
+The full record is in [phase2-runtime-evaluation.md](phase2-runtime-evaluation.md):
+- the pinned release, with checksums;
+- reproducible commands and their results;
+- the comparison, with an evidence level for each cell;
+- the authentication matrix for each CLI and mode;
+- the proposed design and the implementation sequence.
+
+In short:
+
+- **Candidate.** OpenShell **v0.1.10** (`ai-openshell/openshell`, 2026-11-24). It did not
+  start a sandbox with rootless Podman on RHEL 9.6 with SELinux. Twice it left the host's
+  Podman unresponsive until `podman.service` was stopped, and once it left a container,
+  volumes and a network behind after a failed create. Its Podman support is documented for
+  rootless workstation use. Bind mounts of PAC's checkout are denied under enforcement.
+- **Credentials.** The shipped profiles broker only a Claude **API key**, and nothing for
+  agy's personal login. For Codex ChatGPT the only path is an upstream example that writes
+  a placeholder `auth.json`. So brokering would not cover the subscription modes PAC must
+  keep.
+- **Decision** (owner review): the Podman launcher is the provisional Phase 2 runtime and
+  the one mechanism for checks and attempts. OpenShell is **not selected on current
+  evidence**, which is not a finding that it is incompatible: its isolation was never
+  observed here. The evidence that would reopen the decision is listed there. Further
+  runtime experiments use a disposable VM.
+- **Tightened design** (proposed): Temporal authorization on top of mTLS, with a
+  reproducible matrix against the pinned 1.32.1 server and the deployment options with their
+  costs. Option C is recommended, with namespace-wide `write` for trusted components as a
+  *proposed* tradeoff, not an accepted exposure. It is rolled out in two steps only after
+  attempts leave the pool workers, and its residual trusted-worker risk is stated. No custom
+  build or namespace-wide `write` is approved; secret-exposure prevention in layers, with output
+  scanning only as fail-closed defense in depth; expected inherited and credential mounts
+  for each container kind; strict use of *proven isolation*, *tested locally* and
+  *acknowledged exposure*; a conservative network policy (attempts reach only their
+  provider, through an allowlisting proxy on an internal network).
+- **Not done.** No Claude, Codex or agy login was exercised: no real login was available,
+  and the live login data was not touched. Every per-CLI authentication claim is marked
+  documented or unverified there.
+
+### Evaluate the execution runtime before extending the custom sandbox
+
+Evaluate NVIDIA OpenShell as the sole external runtime candidate before implementing
+Phase 2, using the existing Podman launcher as the baseline. This is an evaluation gate,
+not a decision to install OpenShell. Keep
+Temporal as the coordinator and PAC as the owner of routing, independent review and
+publishing policy; a selected runtime supplies execution isolation and credential access.
+The existing Phase 1 deployment and publication gates still apply.
+
+OpenShell is a candidate because it attaches explicitly selected credential providers to
+a sandbox and supplies eligible credentials as placeholders, resolving them in a proxy
+only for authorized requests. That could avoid exposing raw credentials to agent code
+for supported integrations. It must be verified for our actual CLI login flows, rather
+than assumed to work for every credential file or protocol.
+[OpenShell providers and credential injection](https://docs.nvidia.com/openshell/how-it-works/providers/overview)
+
+Evaluate a pinned release with disposable repositories and dummy credentials:
+
+| Requirement | Evidence required before selecting a runtime |
+|---|---|
+| CLI compatibility | Claude, Codex and Antigravity start, resume and use their required account login/OAuth flows; refresh and expiration behave correctly |
+| Account and attempt isolation | Concurrent attempts receive only explicitly authorized providers or login mounts; another account's credentials and another run's files remain inaccessible |
+| Credential protection | For brokered credentials, raw values are absent from the agent's environment, files and output; requests to unauthorized destinations fail. Document any flow that still requires readable credentials |
+| Reviewer permissions | Source writes fail at the filesystem boundary for reviewers and scouts, with separate writable scratch |
+| Network boundaries | Agent-controlled commands cannot reach Temporal, tracker/publisher administration, host services or runtime management sockets; approved provider/dependency access works |
+| Temporal lifecycle | Activity cancellation, timeout and worker failure stop descendants and clean resources; retries cannot leave duplicate active attempts |
+| Resource controls | CPU, memory, process, scratch and checkout limits work on the target host; capacity and quota failover retain their current behavior |
+| Secret lifecycle | Prove how OpenBao supplies or rotates provider credentials, how access is revoked, and which component owns refresh tokens; record any additional secret copies and access rights |
+| Operations | Validate deployment, upgrades, audit output, trusted components and rollback on the actual host; compare ongoing operational work with the Podman implementation |
+
+Record the comparison, test evidence, unsupported flows and selected approach in this
+plan before further custom sandbox development. If selecting OpenShell, specify how
+Phase 1 checks and Phase 2 attempts share the runtime, or document why a temporary split
+is needed and how it ends. If retaining Podman, record which requirements make it the
+better fit and the remaining implementation work. Prefer brokered credential use where
+supported; selected-account file mounts remain an explicit compatibility fallback.
+
+### Login once per account, reuse across OpenShell attempts (proposed)
+
+Product requirement: the operator authenticates once per CLI/account in a trusted setup
+session, then subsequent authorized OpenShell attempts use that identity without another
+browser prompt until renewal or reauthorization is required. This is not one universal
+login for three vendors, and it does not promise an indefinitely valid session.
+
+Today `pac-stack login <cli>` starts a disposable container with the entire persistent
+`agent-home` mounted; every pool uses that home. Replace this with an account-selecting
+setup flow (for example, `pac-stack login <cli> --account <name>`, proposed syntax), backed
+by the vendor's native login. Do not create a new identity provider or browser login UI.
+Show account identity, authentication mode, readiness and reauthorization instructions,
+never tokens. Keep this setup session separate from repository execution, with no checkout
+or repository-controlled hooks/configuration loaded.
+
+| CLI | Documented mechanism | PAC decision / validation needed |
+|---|---|---|
+| Claude | Separate `CLAUDE_CONFIG_DIR` values isolate account configurations; `claude setup-token` supplies a subscription OAuth token for noninteractive use | Preserve subscription identity if that is the chosen mode. Test a dedicated OpenShell profile for that token and required endpoints; the stock Anthropic API-key profile is not proof of subscription support. A native account store is a compatibility fallback, not secretless operation |
+| Codex | Login can use device authentication and a file-backed cache under the account's `CODEX_HOME` | PAC currently forces ChatGPT login in `agent.argv`; Fullsend's custom API provider is not a drop-in replacement. Prove the chosen account-auth adapter or explicitly choose API billing before changing that behavior |
+| Antigravity (`agy`) | Native login uses an OS keyring and supports a remote SSH browser flow; enterprise/headless ADC is separately documented | Test persistence with a dedicated account keyring in the target Linux/container environment. Never mount the host's general keyring or D-Bus socket. ADC is an explicit alternative with its own project/entitlements, not an assumed conversion of personal login |
+
+Sources: [Claude authentication](https://code.claude.com/docs/en/authentication),
+[Codex authentication](https://learn.chatgpt.com/docs/auth),
+[Antigravity authentication](https://antigravity.google/docs/install?tab=cli).
+
+**Preferred delivery:** keep the canonical account credentials in trusted storage outside
+attempts. Attach only the selected account's OpenShell provider to each attempt, with
+endpoint and executable restrictions. OpenShell supports placeholders and gateway-managed
+refresh for configured provider profiles; this does not establish support for proprietary
+CLI subscription flows. Its stock Anthropic profile explicitly expects a Console API key.
+Prove refresh and CLI compatibility before claiming that raw login credentials stay outside
+the sandbox. Keep refresh secrets out of Temporal inputs and provider configuration in Git
+free of secret values. [OpenShell provider contracts](https://docs.nvidia.com/openshell/how-it-works/providers/overview)
+
+**Compatibility fallback:** where native credential storage is required, expose only the
+selected account's necessary auth material through an isolated adapter, with attempt-local
+configuration and scratch. This makes those credentials readable to the attempt; clearly
+show that weaker mode and restrict it to the supported trust model. Never copy an entire
+personal home into a sandbox or automatically switch from subscription to API billing.
+If an adapter cannot safely support a CLI, hold that route as unsupported/needs-login.
+
+**Refresh is stateful, not a one-time copy.** Codex's account-auth automation guidance
+requires trusted private infrastructure, persistence of the refreshed `auth.json`, and one
+serialized job stream per cache; it explicitly excludes public/open-source repositories.
+Do not apply that cache-sharing recipe to PAC's untrusted/public repository jobs. For an
+eligible private route, serialize the entire use of a cache across all pools for that
+account, preserve native refresh writes atomically, and never restore an old seed over
+new credentials. Other CLI adapters need their own refresh/concurrency evidence. Brokered
+concurrency is a separate capability to prove, not a reason to fan out refresh tokens.
+[Codex account-auth automation constraints](https://learn.chatgpt.com/docs/auth/ci-cd-auth)
+
+Acceptance evidence before enabling reusable logins:
+
+- Authenticate account A once; destroy the setup session; start two fresh attempt sandboxes
+  sequentially and confirm A is reused without another login. Repeat after host restart.
+- Run account B independently; neither account can read/use the other's credentials, and
+  reviewer selection still excludes the implementer's identity across pools.
+- Exercise expiration, native refresh, concurrent requests and a crash during credential
+  persistence. Confirm the newest valid state survives and stale writers cannot overwrite it.
+- Revoke/logout A, deny new admission, and apply a documented policy to existing attempts;
+  distinguish local deletion from upstream revocation and access-token expiry.
+- For brokered mode, sentinel secrets never appear inside the sandbox or in histories,
+  logs or artifacts. For file/keyring mode, test and document the permitted exposure.
+- Validate Claude subscription, Codex ChatGPT and agy personal/enterprise modes separately.
+  No claim of support based solely on an API-key example or another CLI's success.
+
+### Attempt isolation requirements
 
 `ansible/roles/pac/templates/pac-agent.container.j2` mounts all runs, scratch directories,
 and the shared agent home into each pool container under the same user. In
@@ -269,8 +739,9 @@ before designing the layout and migration.
 
 Separate the long-lived queue worker from the environment executing agent-controlled
 commands, using the sandbox mechanism shared with Phase 1. Mount only the selected run's
-checkout and scratch directory into an attempt. Mount only the selected account's login
-storage, and prevent access to other accounts. Use read-only source mounts for reviewers
+checkout and scratch directory into an attempt. Authorize only the selected account's
+credential providers, or mount only its login storage where the CLI requires files, and
+prevent access to other accounts. Use read-only source mounts for reviewers
 and scouts, with separate writable scratch if needed. Apply these boundaries consistently
 across supported CLIs.
 
@@ -409,6 +880,35 @@ results, migration/rollback instructions, and an explicit list of any unresolved
 Mark work complete only with evidence; leave blocked criteria visibly open.
 
 ## Fullsend reference
+
+### Follow-up product review, 2026-11-28
+
+The following are PAC proposals informed by Fullsend, not features already implemented
+here. Keep Temporal, OpenProject, Gitea and Ansible; no Fullsend dependency is proposed.
+
+| Fullsend idea | Suggested PAC improvement | Placement |
+|---|---|---|
+| Declarative enrollment, effective settings and drift/status | Extend planned `repos status` with desired/applied configuration revisions, schema compatibility and actionable states such as ready, needs-login, draining, incompatible and unknown | Phases 3–4; complements existing provenance work |
+| Validate before changing managed installations; preview changes | Make the standard Git/Ansible route workflow validate its complete proposed inventory and show affected accounts, routes and repositories before applying; invalid selectors must not partially mutate configuration | Route lifecycle work; reuse Ansible preview rather than adding a PAC apply engine |
+| Several credential-delivery levels, chosen by need | Prefer prefetched inputs and control-side publication when agents need no service credential; then OpenShell providers; use a narrow host service only for operations providers cannot express, and readable auth files only as an explicit fallback | Phase 2; PAC already keeps publishing in the control worker |
+| Runner-controlled inference routes and credential refresh | Keep endpoint/profile selection outside repository control, report authentication mode and billing identity, and fail closed instead of falling back to a broader credential | Phase 2 account onboarding |
+| Incremental adoption with evidence | Offer an initial plan/review-only repository mode before implementation and owner-authorized repair; measure useful findings, accepted work, rework, CI failures and operator intervention before expanding permissions | Phase 3 readiness and Phase 5 rollout; human merging remains mandatory |
+
+Fullsend's repository guide provides the enrollment, preview and compatibility patterns;
+PAC should adapt them through its existing inventory and diagnostics.
+[Repository management](https://fullsend.sh/docs/guides/getting-started/repo-management)
+Its architecture describes credential-delivery tiers and keeps endpoint selection under
+runner control. Apply that principle without moving PAC's publisher into agent sandboxes.
+[Architecture](https://fullsend.sh/docs/architecture)
+Its adoption guide starts with advisory work and expands with team confidence; PAC should
+make permissions explicit and reversible rather than infer consent from successful runs.
+[Incremental adoption](https://fullsend.sh/docs/guides/user/adoption)
+
+Fullsend's Codex integration uses a custom model provider and a runner-controlled credential
+handoff for API/gateway routes. That is useful design evidence for OpenShell integration,
+but it does not demonstrate reuse of PAC's forced ChatGPT login. Keep subscription and
+API/gateway authentication as separate compatibility cases.
+[Fullsend Codex runtime](https://fullsend.sh/docs/runtimes/codex)
 
 Fullsend's [repository management guide](https://fullsend.sh/docs/guides/getting-started/repo-management)
 provides the inspiration for declarative fleet settings, status, and drift detection. PAC
