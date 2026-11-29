@@ -1,5 +1,7 @@
 # Disposable-VM validation sequence
 
+The condensed, runnable version is [vm-handoff.md](vm-handoff.md).
+
 Validation for the Phase 1 closeout and the Phase 2 prerequisites on branch
 `phase1-check-sandbox`. This is a plan; nothing here has been run on a VM yet. Run the stages
 in order. A failed step stops its stage, and the result is recorded, not worked around. Each
@@ -15,9 +17,10 @@ evidence.
   until stage 3.
 - **Deploy** this branch with `./deploy.sh` and a VM-only inventory, `pac_sandbox_network:
   none` (default) and `enable_tekton: false` until stage 3.
-- **Record for every step:** the command, its output, PASS or FAIL, and the versions
+- **Record for every step:** the command, its full output, PASS or FAIL, and the versions
   (`podman version`, `getenforce`, `uname -r`, `rpm -q container-selinux crun netavark`). Keep
-  the record under `docs/` as `vm-validation-results-<date>.md`.
+  the record under `docs/` as `vm-validation-results-<date>.md`. Test-suite runs keep their
+  full log and JUnit XML (`pytest -rA --junitxml=…`), never only the summary line.
 
 Container experiments go here, not on the development workstation. The workstation's Podman
 is shared with other services, and its disk is nearly full.
@@ -82,6 +85,7 @@ blocked on the account layout.
 
 | Stage | Blocked by | Content |
 |---|---|---|
+| Temporal matrix rerun with the revised harness (evidence only) | the VM ([vm-handoff.md](vm-handoff.md#pending-vm-task-outside-this-sequence)) | its result makes the provisional cells final; it does not decide authorization |
 | Temporal access control | **the authorization decision**, and attempts running in their own containers | the chosen option on the VM (B, then C, if C is chosen), each step its own deployment; check that no container running agent or repository commands holds a Temporal certificate or token; the matrix harness (current version: its `DEADLINE_EXCEEDED` handling changed after the recorded run) against the VM's server; rejection tests; an upgrade with and without `--allow-no-auth` |
 | Accounts | **the account details**, then the VM | the migration dry run, copy and rollback rehearsal; `pac-stack login --account`; credential references delivered to attempts |
 | Login validation per mode | the accounts stage, and disposable accounts | Claude `/login` and setup-token, Codex ChatGPT, agy personal; each through the egress proxy (compatibility currently unverified) |

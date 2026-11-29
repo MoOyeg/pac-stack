@@ -506,6 +506,9 @@ Writer permissions. This section gives the evidence for that decision.
   exact configuration, commands, versions, and expected versus observed results (0
   mismatches) are in [temporal-authz-matrix.md](temporal-authz-matrix.md). Every finding
   below holds for that configuration, not for Temporal in general.
+- **Provisional.** The harness's reading of `DEADLINE_EXCEEDED` changed after the recorded
+  run. Until the revised harness runs again, every "allowed" cell outside the three poll rows
+  is provisional. `DENIED` and refused cells are not affected by that change.
 - **The deployment options it compares:**
   - A: no TLS, no authorizer (PAC today);
   - B: frontend mTLS only;
@@ -601,10 +604,21 @@ owner's decision.**
   pool worker runs only PAC's code; the attempt container has no credential and no route to
   Temporal.
   1. **B, mTLS.** Certificates for the control worker, the sandbox launcher, the control API,
-     operator tools, the UI, the pruner, and the pool workers (only once step 4 is done);
-     then the frontend requires them. A server that requires certificates refuses a pool
-     worker without one, so B cannot be switched on before step 4. No intermediate deployment
-     exists in which a process that runs repository or agent commands holds a certificate.
+     operator tools, the UI, the pruner, and the pool workers (only once attempts leave them);
+     then the frontend requires them.
+
+     mTLS is authentication only. It refuses a client without a certificate, but it cannot
+     stop a certificate from being issued to, or mounted into, the wrong process. The
+     ordering is therefore enforced by deployment checks (proposed, not implemented):
+     - the deployer fails, before issuing or mounting any Temporal credential, if any agent
+       pool worker still runs attempts in its own process. That is a single setting naming
+       the attempt runtime, asserted like the sandbox network today;
+     - the units it renders give Temporal credentials only to the components listed above;
+     - `tools/validate-sandbox-host.sh` gains a check: no container that runs agent or
+       repository commands (attempts, checks, pool workers while they still run CLIs) has a
+       Temporal certificate, key or token in its mounts, secrets or environment;
+     - a rejection test: a client presenting no certificate is refused (the matrix harness,
+       option B).
   2. **C, roles.** Tokens: `read` for the UI; `write` for each PAC component; the
      `internal-frontend` service; rejection tests from the matrix harness.
 
@@ -672,8 +686,10 @@ implementation of it, *tested locally* and not deployed in any container. For ea
      any public name, even though private addresses stay blocked. So discovery is used only
      in a disposable evaluation environment, with dummy or disposable credentials, never with
      an account that matters.
-   - `pac.egress` enforces this: a policy refuses `discovery=True` without
-     `disposable_evaluation=True`, and nothing in PAC sets either (tested).
+   - `pac.egress` requires an explicit declaration: a policy refuses `discovery=True` without
+     `disposable_evaluation=True`, and nothing in PAC sets either (tested). The declaration
+     guards against accidental use. It does not prove that the environment is disposable or
+     that its credentials are dummies; that rests on the person running the evaluation.
    - A Squid evaluation follows the same rule.
 
 **Fail-closed behavior** (each tested; `tests/pac/test_pac_egress.py`, 39 cases on real

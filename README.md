@@ -61,6 +61,7 @@ item and tick it. [docs/quickstart.md](docs/quickstart.md) walks through it.
 - [Improvements plan](docs/improvements.md): execution isolation, repository management, and PR repair
 - [Phase 2 runtime evaluation](docs/phase2-runtime-evaluation.md): OpenShell compared with the Podman launcher
 - [VM validation](docs/vm-validation.md): the disposable-VM sequence for the open acceptance criteria
+- [VM handoff](docs/vm-handoff.md): access, ordered commands, expected results and cleanup for that sequence
 - [Claude implementation prompt](docs/claude-improvements-prompt.md): handoff for building the improvements
 
 ## Layout

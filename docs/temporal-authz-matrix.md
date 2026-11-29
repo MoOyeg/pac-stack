@@ -1,5 +1,11 @@
 # Temporal authorization matrix (experiment record)
 
+**Status: provisional.** The harness's handling of `DEADLINE_EXCEEDED` changed after this run.
+Every "allowed" cell outside the three poll rows (`PollWorkflowTaskQueue pac-control`,
+`PollActivityTaskQueue pac-control`, `PollActivityTaskQueue pac-sandbox`)
+stays provisional until the revised harness runs again ([vm-validation.md](vm-validation.md)).
+`DENIED` and refused cells are not affected by that change.
+
 These findings hold for **this experiment's configuration only**. They are not general
 statements about Temporal, and not yet observed on the deployment host.
 

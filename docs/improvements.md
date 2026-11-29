@@ -31,9 +31,7 @@ Scope is frozen for review. Each open item has one blocker; none blocks everythi
 | Open item | Blocked by | Not blocked by |
 |---|---|---|
 | Code review of the changes on this branch | nothing | — |
-| Phase 1: mount guard and `/run/secrets` under root Podman and SELinux | **the disposable VM** ([vm-validation.md](vm-validation.md), stage 1), then the deployment host | accounts, authorization |
-| Phase 1: network criterion (host blocked from the sandbox network) | **the VM** (stage 2.3), then the deployment host | accounts, authorization |
-| Phase 1: a full work-item run with signed-in CLIs | **disposable accounts** and the VM (stage 3) | account *layout*, authorization |
+| Phase 1: the deployment checks listed in [Phase 1 evidence and pending checks](#phase-1-evidence-and-pending-checks-2026-11-29) | **the VM** for most; **disposable accounts** for the full run | account *layout*, authorization |
 | Phase 2: egress proxy choice and attempt network | **the VM** (stage 2) | accounts, authorization |
 | Phase 2: Temporal access control (implementation) | **the authorization decision**, and attempts running outside the pool workers (no process that runs agent commands may hold a Temporal credential) | accounts; the VM only for acceptance |
 | Phase 2: attempt launcher, generic parts (rw/ro mounts, a guard per attempt) | nothing for local work; the VM for acceptance | accounts (except the account mount itself), authorization |
@@ -275,6 +273,41 @@ Acceptance criteria:
 - The sandbox mechanism is the one Phase 2 adopts, or the plan records why two are needed.
 
 ### Phase 1 status, 2026-11-28: validated on a deployment host; not complete (network isolation open)
+
+### Known test issue: one unidentified intermittent failure, 2026-11-29
+
+While each review commit was checked out on its own and tested without the container tests,
+one test failed once, at the docs-only commit `decca9e`. Its name was not captured: only the
+summary line was kept. The same suite passed at that commit when rerun, and in later runs.
+The failing test, and so its cause, are **unidentified**. Passing reruns do not resolve it.
+
+Future suite runs keep full logs and JUnit results, so a failure names itself:
+
+```sh
+.venv/bin/python -m pytest -rA --junitxml=results/junit-$(date +%Y%m%dT%H%M%S).xml 2>&1 | tee results/pytest-$(date +%Y%m%dT%H%M%S).log
+```
+
+No further repeated runs on the development workstation to chase it.
+
+### Phase 1 evidence and pending checks, 2026-11-29
+
+Evidence levels:
+- **T**: tested locally, rootless Podman on the development workstation, in the suite;
+- **R**: reported from the deployment-host run in `e64737b`;
+- **pending**: a named step in [vm-validation.md](vm-validation.md) that has not run.
+
+Established evidence stays; only the listed checks are outstanding.
+
+| Criterion | Established | Pending deployment checks |
+|---|---|---|
+| No tracker/publisher secret in a check's environment, files or processes | T (sentinels, `/run/secrets` mask, mount guard with injected mounts); R (no credential in env, no git metadata, no socket) | 1.2 the mask and the guard under root Podman, SELinux and `podman-remote`; 1.4 a real `mounts.conf` entry outside `/run/secrets` refused |
+| No access to Temporal, OpenProject, Gitea or other private services | T (`none`: no interface but loopback; no host listener answers); R (loopback only on the host) | 2.1 the probes on the VM. The `isolated` network counts only with 2.3, then the deployment host |
+| Scope violations stop checks; paths revalidated after them | T (workflow tests on Temporal's test server) | 3.3 end to end with signed-in CLIs |
+| Exit codes, output tails, timeouts, cancellation reach the workflow | T; R (timeout returns 124, cancellation propagates) | 2.6 a cancellation through Temporal on the VM |
+| Timeout and cancellation end descendants and clean up; umask 022 | T; R (container gone after timeout and cancellation; umask) | 2.7 sandbox worker killed mid-check; 2.8 reboot mid-check; 2.9 nothing left behind |
+| No checks in the control worker, for any run | T; R | none |
+| One mechanism shared with Phase 2 | — | not a VM check: open until Phase 2 adopts it |
+| A full work-item run with signed-in CLIs | — | 3.2–3.5, needs disposable accounts |
 
 Phase 1 is complete only when all of these hold:
 
