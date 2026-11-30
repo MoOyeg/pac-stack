@@ -14,6 +14,12 @@ would justify evaluating it again. Further runtime experiments use a disposable 
 development workstation. The tightened Phase 2 design follows the evidence, in
 [Phase 2 design on the Podman launcher](#phase-2-design-on-the-podman-launcher).
 
+**Phase 1 validation remains open as of 2026-11-30.** The disposable VM run stopped at
+the root Podman mount checks. The revised mount guard and Git ownership check need a
+VM rerun, followed by the offline network and Temporal cleanup probes. The deployment
+host still needs the updated mount and offline network checks. The full work-item run
+requires disposable vendor accounts. [VM results](vm-validation-results-2026-11-30.md)
+
 Evidence levels in this document:
 
 | Mark | Meaning |
@@ -823,8 +829,8 @@ subject to the answer:
 | Step | Content | Depends on |
 |---|---|---|
 | 0 *(done, tested locally)* | For checks: the mount guard (destination, filesystem, source, options, propagation; builtins only; no image entrypoint) and the `/run/secrets` mask. Exposure acknowledgement in `routes.yaml` and the worker log. The non-secret `environment` schema and `CredentialRef`, resolved by Podman. The egress proxy's destination enforcement (`pac.egress`). The Temporal authorization matrix harness | — |
-| 1 | Disposable VM of the deployment OS. On it: `validate-sandbox-host.sh` (including the guard under root Podman and SELinux), then the network probes | a VM |
-| 2 | Attempt egress: a per-attempt internal network and proxy (Squid or `pac.egress`, chosen on the VM); allowlists discovered on the VM with dummy credentials, then enforced; host block for `isolated` (closes the Phase 1 network criterion) | step 1 |
+| 1 | Repeat `validate-sandbox-host.sh` with the revised guard under root Podman and SELinux. Continue to the network probes after the mount checks pass | a fresh VM snapshot |
+| 2 | Attempt egress: a per-attempt internal network and proxy (Squid or `pac.egress`, chosen on the VM); allowlists discovered on the VM with dummy credentials, then enforced | step 1 |
 | 3 | Attempt launcher: attempt spec, expected mounts per role (rw/ro), the guard per attempt, scratch budget, transcript; `run_agent` through it with its interface unchanged; real-Podman tests that a reviewer cannot write and attempts cannot see each other, plus cancel, timeout and budget | steps 1–2; account mounts wait for step 5 |
 | 4 | Temporal, if approved: B (mTLS), then C (roles, `internal-frontend`), each its own deployment, rejection tests from the matrix harness. Only after step 3, so no process that runs agent commands ever holds a Temporal credential | **the authorization decision**; step 3 |
 | 5 | Accounts: layout, login, copy migration with a dry run, leases, revocation, output gates | **the current layout (asked)** |

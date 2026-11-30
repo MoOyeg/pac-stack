@@ -169,27 +169,18 @@ guard yet, and `tools/validate-sandbox-host.sh` reports such an entry.
 | Value | A check reaches | Use when |
 |---|---|---|
 | `none` (default) | nothing: the container has no network interface but loopback | the checks run on what the checkout has (vendored or image-provided dependencies) |
-| `isolated` | the internet, through the `pac-sandbox` Podman network (`isolate=strict`): no container of the stack, and no other Podman network; but also the host's own published ports (below) | **not ready for use**: incomplete until the host's addresses are blocked from that network and that is tested against the deployment host's firewall |
+| `isolated` | network destinations reachable from the host, including its published ports and potentially off-host private services | experimental, with explicit exposure acknowledgement |
 
-Use `none`. `isolated` is incomplete: one exception remains, and nothing in PAC closes it yet. A port the host publishes
-on all addresses (`bind.<service>: 0.0.0.0`, the default for OpenProject, Gitea and the
-Tekton Dashboard) is reachable from the network's gateway address, as from any client on the
-network. Temporal is bound to `127.0.0.1` by default and is not. Closing it means blocking
-the `pac-sandbox` network's subnet from every address of the host, in the deployment host's
-own firewall, and testing that there; until the deployer does that, `isolated` stays
-incomplete, and the deploy refuses it unless `pac_sandbox_network_accept_host_exposure: true`
-says the operator accepts the exception. The flag is rendered into `routes.yaml` as
-`sandbox.host_exposure_acknowledged`, which PAC checks too. With it, the sandbox worker
-reports the network as *not isolated, exposure acknowledged*. Only `none` is reported as
-isolated. The same class of exposure shows with rootless
-Podman: a check on an `isolate=strict` network reached a listener on the host's `0.0.0.0`
-through `host.containers.internal` (2026-11-28, RHEL 9.6, Podman 5.4); with `none` it reached
-nothing (`tests/pac/test_pac_sandbox_integration.py::test_no_network_reaches_no_listener_of_the_host`). Secrets and the control plane are never on that path: Gitea's API still needs a
-token, and the sandbox has none.
+Use `none` for supported verification. The `isolate=strict` setting separates the
+sandbox from other Podman networks. Published host ports can still be reachable, and
+this setting does not restrict egress to dependency destinations. The deploy refuses
+`isolated` unless `pac_sandbox_network_accept_host_exposure: true`. The flag is rendered
+into `routes.yaml` as `sandbox.host_exposure_acknowledged`, and the worker reports the
+acknowledged exposure at startup.
 
-Checks that need credentials (a private package index) get them through the image or through
-`sandbox.environment` in `routes.yaml` (deployer-rendered; not from the repository), never from
-PAC's own.
+Preinstall or vendor dependencies for offline checks. For dependencies fetched from a
+private package index, use credentials in the trusted dependency-fetch step and keep
+them out of the resulting image and the check's environment.
 
 ## Tracker names
 

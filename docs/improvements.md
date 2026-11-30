@@ -7,13 +7,14 @@ allow approved repairs to continue an existing pull request.
 
 This plan began with the repository review dated 2026-11-23.
 
-**Status on 2026-11-28, branch `phase1-check-sandbox`:**
+**Status on 2026-11-30, branch `phase1-check-sandbox`:**
 
-- **Phase 1** is implemented and validated on a deployment host. It is **not complete**:
-  network isolation is still open, and the 2026-11-28 closeout changes have not yet run on a
-  deployment host.
-- **Next:** code review of the branch, then [vm-validation.md](vm-validation.md). Scope is
-  frozen. Blockers are separated in the table below.
+- **Phase 1 testing and evaluation are incomplete.** The disposable VM run stopped at
+  the root Podman mount checks. Offline networking and Temporal cleanup remain untested
+  on the VM. [VM results](vm-validation-results-2026-11-30.md)
+- **Next:** rerun the rootless suite and root Podman mount checks from a fresh VM snapshot
+  with the revised Git ownership check and mount guard. If both pass, run the remaining
+  Phase 1 probes and export the evidence. [VM handoff](vm-handoff.md)
 - **Phase 2's runtime evaluation gate** is decided provisionally (owner review,
   2026-11-28): PAC's Podman launcher is the Phase 2 runtime, and OpenShell v0.1.10 is not
   selected on current evidence. The tightened design is in
@@ -21,8 +22,7 @@ This plan began with the repository review dated 2026-11-23.
   limited to prerequisites that do not depend on the account layout (Phase 1 closeout, part
   2). Migration waits for the current layout.
 - **Phases 3–5** remain proposed.
-- Historical findings below describe the baseline, not necessarily the current branch.
-  Nothing has been published or pushed.
+- Keep the branch private until the security fixes are deployed.
 
 ### What blocks what, 2026-11-29
 
@@ -234,6 +234,10 @@ of implementation.
 
 ## Phase 1 Isolate verification
 
+The [2026-11-30 VM run](vm-validation-results-2026-11-30.md) reached the root Podman
+mount checks. It identified two crun mount formats that the guard refused and a
+legacy Git adoption failure. The fixes need a VM rerun before acceptance.
+
 Historical baseline before this branch: `src/pac/activities.py:run_verify` ran on the control task queue and called
 `src/pac/verify.py:run_checks` with the control worker's entire environment, so the
 OpenProject API key (`PAC_OPENPROJECT_API_KEY`) is present in every check's environment.
@@ -254,25 +258,26 @@ credentials or unrestricted control-plane connectivity, and must not be able to 
 inspect, or alter the worker process. Do not mount the host container socket into an
 environment that executes repository code.
 
-All stack services today share `pac-stack.network`, including Temporal, OpenProject, and
-Gitea. Isolation requires a second Podman network for sandboxes, created by the Ansible
-role, that permits documented dependency-download destinations and denies the internal
-control services. Treat that network as a deliverable of this phase.
+Phase 1 verification runs offline with `pac_sandbox_network: none`. Vendor dependencies
+in the checkout or preinstall them in the trusted check image. Connected verification is
+a separate follow-up. It requires a deployed, default-deny policy that permits documented
+dependency destinations and blocks every other destination, including host and off-host
+private services.
 
 Acceptance criteria:
 
 - A synthetic repository check cannot read sentinel tracker/publisher secrets from its
   environment, filesystem, or another process; use dummy values only.
-- Checks cannot access Temporal, OpenProject, Gitea administration, or other private
-  services through the sandbox network. Document any required exceptions.
+- Checks have only loopback and cannot reach a verified listener on the host. Validate
+  the deployed `none` setting on the disposable VM and deployment host.
 - Scope violations stop execution before checks run; checks cannot expand the publishable
   scope. Revalidate changed paths after commands that can modify the checkout.
 - Exit codes, output tails, timeouts, and cancellation remain available to the workflow.
 - Timeout and cancellation terminate descendants and clean up resources without masking
   the original failure. Existing checks retain conventional umask behavior.
-- The sandbox mechanism is the one Phase 2 adopts, or the plan records why two are needed.
+- Phase 1 uses the launcher selected for Phase 2. Phase 2 verifies reuse.
 
-### Phase 1 status, 2026-11-28: validated on a deployment host; not complete (network isolation open)
+### Phase 1 status, 2026-11-28: initial deployment-host evidence
 
 ### Known test issue: one unidentified intermittent failure, 2026-11-29
 
@@ -284,7 +289,13 @@ The failing test, and so its cause, are **unidentified**. Passing reruns do not 
 Future suite runs keep full logs and JUnit results, so a failure names itself:
 
 ```sh
-.venv/bin/python -m pytest -rA --junitxml=results/junit-$(date +%Y%m%dT%H%M%S).xml 2>&1 | tee results/pytest-$(date +%Y%m%dT%H%M%S).log
+(
+  set -o pipefail
+  mkdir -p results || exit 1
+  test_stamp=$(date +%Y%m%dT%H%M%S)
+  .venv/bin/python -m pytest -rA --junitxml="results/junit-$test_stamp.xml" \
+    2>&1 | tee "results/pytest-$test_stamp.log"
+)
 ```
 
 No further repeated runs on the development workstation to chase it.
@@ -301,12 +312,12 @@ Established evidence stays; only the listed checks are outstanding.
 | Criterion | Established | Pending deployment checks |
 |---|---|---|
 | No tracker/publisher secret in a check's environment, files or processes | T (sentinels, `/run/secrets` mask, mount guard with injected mounts); R (no credential in env, no git metadata, no socket) | 1.2 the mask and the guard under root Podman, SELinux and `podman-remote`; 1.4 a real `mounts.conf` entry outside `/run/secrets` refused |
-| No access to Temporal, OpenProject, Gitea or other private services | T (`none`: no interface but loopback; no host listener answers); R (loopback only on the host) | 2.1 the probes on the VM. The `isolated` network counts only with 2.3, then the deployment host |
+| No access to Temporal, OpenProject, Gitea or other private services | T (`none`: no interface but loopback; no host listener answers); R (loopback only on the host) | 2.1 the offline probe on the VM, then on the deployment host |
 | Scope violations stop checks; paths revalidated after them | T (workflow tests on Temporal's test server) | 3.3 end to end with signed-in CLIs |
-| Exit codes, output tails, timeouts, cancellation reach the workflow | T; R (timeout returns 124, cancellation propagates) | 2.6 a cancellation through Temporal on the VM |
+| Exit codes, output tails, timeouts, cancellation reach the workflow | T; R (timeout returns 124, cancellation propagates) | 2.6 timeout and cancellation through Temporal on the VM |
 | Timeout and cancellation end descendants and clean up; umask 022 | T; R (container gone after timeout and cancellation; umask) | 2.7 sandbox worker killed mid-check; 2.8 reboot mid-check; 2.9 nothing left behind |
 | No checks in the control worker, for any run | T; R | none |
-| One mechanism shared with Phase 2 | — | not a VM check: open until Phase 2 adopts it |
+| Shared launcher | T (Phase 1 uses `Sandbox`, provisionally selected for Phase 2) | Phase 2 validates reuse when it implements per-attempt containers |
 | A full work-item run with signed-in CLIs | — | 3.2–3.5, needs disposable accounts |
 
 Phase 1 is complete only when all of these hold:
@@ -318,19 +329,19 @@ Phase 1 is complete only when all of these hold:
       directories 2755, a swapped checkout refused); a check's container removed on timeout
       and cancellation; an agent (uid 2001) moving a submodule, committed and pushed.
       Evidence: "Deployment-host validation, 2026-11-28" below.
-- [ ] **The network**: `pac_sandbox_network` stays `none`. `isolated` counts only once the
-      host's addresses are blocked from the `pac-sandbox` subnet and that is tested against
-      the deployment host's firewall. The deploy now refuses `isolated` unless the operator
-      sets `pac_sandbox_network_accept_host_exposure: true`.
-- [ ] **No host default mounts, on the deployment host**: the `/run/secrets` mask in checks
-      and agents, and the checks' mount guard, are implemented and tested with rootless
-      Podman (closeout below). They still need a run of the updated
-      `tools/validate-sandbox-host.sh` with root Podman, `podman-remote` and SELinux: on a
-      disposable VM first, then on the deployment host. Until then, nobody has seen whether
-      root Podman adds a mount point the guard doesn't expect; if it does, every check fails
-      closed.
+- [ ] **Offline verification**: run the positive-control network probe with
+      `pac_sandbox_network: none` on the disposable VM, then on the deployment host.
+- [ ] **No host default mounts on the deployment host.** The VM baseline failed with 16
+      failed checks because the guard refused crun's masks. Rerun
+      `tools/validate-sandbox-host.sh` with the revised guard on the VM, then repeat the
+      baseline on the deployment host. Run the sentinel mount probe on the VM after its
+      baseline passes.
 - [x] **No checks in the control worker**, for any run: runs on the old verify branch fail
       verify without running checks (below), whether or not they were drained.
+- [ ] **Temporal cleanup**: run the timeout, cancellation, worker-loss and reboot probes
+      on the disposable VM.
+- [ ] **Full work-item run**: use disposable vendor accounts to validate signed-in implementation
+      and independent review, scope enforcement, offline checks and restart recovery on the VM.
 
 What was built: `src/pac/sandbox.py` (the launcher), a third worker kind
 (`python -m pac.worker sandbox`) on the `pac-sandbox` task queue, the activities
@@ -385,11 +396,10 @@ the previous revision; the role does not remove `pac-sandbox.container` and
 systemd; a run that already took the `isolated-verify` branch must finish on the new code
 first (Temporal's rule for patches).
 
-Known limitations: a `mounts.conf` entry aimed at a path other than `/run/secrets` still
-reaches checks and agents. The default `/run/secrets` one no longer does (closeout, below),
-and the host script reports any other entry. The checkout itself is not size-bounded (as
-before); the network choice is
-host-wide, not per repository; the sandbox worker is root-equivalent through the socket.
+Known limitations: a `mounts.conf` entry outside `/run/secrets` stops check execution at
+the mount guard. Long-lived agent containers still receive that mount, and the host script
+flags it. The checkout itself has no size bound. The network setting is host-wide, and
+the sandbox worker is root-equivalent through the socket.
 Checks have no git repository: the checkout's metadata is not mounted into their container
 (before, the check user could not use it either: git refused it as owned by another user).
 Runs on the old verify branch (`run_verify`) fail verify instead of running their checks:
@@ -524,8 +534,7 @@ Podman containers (RHEL 9.6, Podman 5.4.0, SELinux enforcing). No deployment hos
     `/run/secrets` are empty, and flags any `mounts.conf` entry aimed elsewhere. That part
     has **not run on the deployment host** (criterion above).
 
-**2. Network isolation: still open; the supported default is verified, and `isolated` is now
-refused by the deploy.**
+**2. Network evidence: offline mode tested locally; connected mode requires exposure acknowledgement.**
 
 - `none`: a listener on the host's `0.0.0.0` does not answer a check at loopback, the host's
   addresses, `host.containers.internal` or `169.254.1.2`
@@ -549,9 +558,9 @@ nothing is migrated.
 
 **Still open for Phase 1** (deployment-dependent):
 
-- the network criterion;
-- a deployment-host run of the updated validation script;
-- a full work-item run with signed-in CLIs (as before).
+- the offline network probe on the VM and deployment host;
+- the VM mount and Temporal cleanup probes, plus a deployment-host run of the updated validation script;
+- a full work-item run with signed-in CLIs.
 
 ### Phase 1 closeout, part 2, and Phase 2 prerequisites, 2026-11-28
 

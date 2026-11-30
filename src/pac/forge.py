@@ -17,12 +17,14 @@ commit_push): a submodule there is the checkout's, and its own config can run pr
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -90,7 +92,15 @@ def trusted_git_dir(dest: Path) -> Path:
     _secure_parents(dest)
     gitdir = git_dir(dest)
     if not os.path.lexists(gitdir):
-        _adopt_legacy(dest)
+        # Lock the protected run directory across adoption, including recovery from a
+        # partially completed move. Another caller may already have published the sidecar.
+        fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if not os.path.lexists(gitdir):
+                _adopt_legacy(dest)
+        finally:
+            os.close(fd)
     _secure_dir(gitdir, {os.geteuid()})
     return gitdir
 
@@ -112,19 +122,45 @@ def _new_metadata(path: Path) -> None:
 def _point_at(dest: Path, gitdir: Path) -> None:
     """The checkout's .git file, for the agents' own (read-only) git commands. Nothing of the
     control worker's reads it."""
-    (dest / ".git").write_text(f"gitdir: {gitdir}\n")
+    # The checkout is writable by the agent group. Replace its entry atomically rather
+    # than opening a .git path that an agent could replace with a symlink.
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        pointer = Path(tmp) / "git-pointer"
+        pointer.write_text(f"gitdir: {gitdir}\n")
+        pointer.chmod(0o644)
+        pointer.replace(dest / ".git")
+
+
+def _check_legacy_dir(path: Path) -> None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        raise ForgeError(f"{path} has no legacy git metadata") from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise ForgeError(f"{path} is not a legacy git directory owned by this worker")
 
 
 def _adopt_legacy(dest: Path) -> None:
-    """Move a checkout's metadata out of it, without trusting it: the old `.git` (anyone who
-    could write the checkout could have written it) is only read through upload-pack, which
-    git keeps safe to run against an untrusted repository (git(1), SECURITY). New metadata
-    gets that HEAD's commit and branch, an index of HEAD, and nothing of the old config or
-    hooks; the old directory leaves the checkout."""
+    """Move the worker-owned legacy directory to a protected path before reading it.
+
+    The old contents were group-shared. Use upload-pack to import HEAD without loading
+    legacy hooks or retaining config. Publish the sidecar only after installing the
+    checkout pointer. A failed adoption leaves the retired directory for retry.
+    """
     legacy = dest / ".git"
-    if not legacy.is_dir() or legacy.is_symlink():
-        raise ForgeError(f"{dest} has no git metadata (neither {git_dir(dest)} nor .git)")
-    url = f"file://{legacy}"
+    _check_legacy_dir(dest)
+    retired = dest.parent / f"{GIT_DIR}.legacy"
+    if not os.path.lexists(retired):
+        _check_legacy_dir(legacy)
+        try:
+            legacy.rename(retired)
+        except OSError as exc:
+            raise ForgeError(f"cannot retire {legacy}: {exc.strerror}") from exc
+    # Recheck at the protected path in case the entry was replaced during the move.
+    _check_legacy_dir(retired)
+    # upload-pack accepts a bare Git directory, and the retired legacy repository's
+    # administrative directory has the same layout.
+    url = retired.as_uri()
     staging = dest.parent / f"{GIT_DIR}.adopting"
     shutil.rmtree(staging, ignore_errors=True)
     _new_metadata(staging)
@@ -139,11 +175,8 @@ def _adopt_legacy(dest: Path) -> None:
     else:
         _git("--git-dir", str(staging), "update-ref", "--no-deref", "HEAD", sha)
     _git_in(staging, dest, "read-tree", "HEAD")
-    staging.rename(git_dir(dest))
-    retired = dest.parent / f"{GIT_DIR}.legacy"
-    shutil.rmtree(retired, ignore_errors=True)
-    legacy.rename(retired)
     _point_at(dest, git_dir(dest))
+    staging.rename(git_dir(dest))
     shutil.rmtree(retired, ignore_errors=True)
 
 

@@ -3,10 +3,10 @@
 The condensed, runnable version is [vm-handoff.md](vm-handoff.md).
 
 Validation for the Phase 1 closeout and the Phase 2 prerequisites on branch
-`phase1-check-sandbox`. This is a plan; nothing here has been run on a VM yet. Run the stages
-in order. A failed step stops its stage, and the result is recorded, not worked around. Each
-stage names the acceptance criteria it can close. A criterion closes only on its stated
-evidence.
+`phase1-check-sandbox`. The [2026-11-30 run](vm-validation-results-2026-11-30.md)
+stopped at handoff step 3 after 16 failed host mount checks. Retry the rootless suite
+and the mount checks from a fresh VM snapshot. Continue to the remaining probes only
+after both pass. Each stage names the evidence required to close its acceptance criteria.
 
 ## The VM
 
@@ -32,7 +32,7 @@ is shared with other services, and its disk is nearly full.
 | 1.1 | `sudo pac-stack status` | `pac-control-worker`, `pac-sandbox`, an agent worker and `podman.socket` are active |
 | 1.2 | copy `tools/validate-sandbox-host.sh` to the VM; `sudo bash validate-sandbox-host.sh </dev/null` | every check PASSes, including the new ones: the guard accepts this host's container mounts; a check's and an agent's `/run/secrets` are empty; `mounts.conf` mounts nothing outside `/run/secrets` |
 | 1.3 | only if 1.2 says the guard refused: `sudo podman run --rm --read-only --network none --tmpfs /run/secrets:ro,size=4k --user 2001:2000 -v <a run>/repo:<same>:z,nosuid,nodev <pac_sandbox_image> cat /proc/self/mountinfo` | the extra mount is identified; the guard's table changes in a reviewed commit; 1.2 is repeated |
-| 1.4 | add a temporary entry outside `/run/secrets` to `/etc/containers/mounts.conf` (a directory holding a sentinel, mounted at `/etc/pki/pac-vm-test`), then rerun 1.2's check step | the check is refused (exit 126, "unexpected mount at /etc/pki/pac-vm-test"), never runs, and the sentinel is not in its output; an agent container *does* show the entry, as documented (no guard there yet) |
+| 1.4 | add a temporary entry outside `/run/secrets` to root Podman's effective mounts file, then run the dedicated probe in the handoff | the guard returns 126, identifies the test mount, and the check's start marker is absent |
 | 1.5 | remove the entry; rerun 1.2 | all PASS again |
 | 1.6 | `podman-remote` path: 1.2 runs it already (the worker uses `CONTAINER_HOST`); confirm with `sudo pac-stack logs pac-sandbox` that checks ran through the socket | yes |
 | 1.7 | (optional) the same on a FIPS-enabled VM | the guard accepts the FIPS crypto-policy mount |
@@ -47,20 +47,20 @@ A run on the deployment host itself is still required to close the criterion as 
 
 | Step | Command / action | Pass when |
 |---|---|---|
-| 2.1 | from a check (network `none`): probe a listener on the VM's `0.0.0.0`, its address, `host.containers.internal`, the gateway of `pac-stack`, `169.254.169.254`, and the published ports of OpenProject, Gitea and Temporal | nothing answers |
-| 2.2 | `pac_sandbox_network: isolated` with the acceptance flag, *before* any host block: the same probes | the documented exposure reproduces (host listeners answer). This shows the probe detects it |
-| 2.3 | a host firewall block of the `pac-sandbox` subnet to every address of the VM (an nftables rule, deployed by hand for the test); the same probes, plus a public HTTPS name | host listeners are silent; the internet answers. Only this closes the Phase 1 network criterion (on the VM; then on the deployment host) |
+| 2.1 | with network `none`, confirm the host can reach a test listener at the VM's non-loopback address, then dispatch the network probe through Temporal | the check sees only loopback and the same listener is unreachable |
+| 2.2 | optional connected-network investigation: use `isolated` with the acceptance flag and test the VM listener before host blocking | the documented host reachability reproduces |
+| 2.3 | optional connected-network investigation: validate any proposed deployed default-deny policy against an allowed dependency destination, a denied public destination, the host and a reachable off-host private listener | only the allowed dependency endpoint answers; return to `none` for Phase 1 |
 | 2.4 | the egress proxy candidates (dummy credentials only; discovery mode only here): Squid (peek-and-splice) and `pac.egress`, each in a container on an `--internal` network with a client container; run the cases of `tests/pac/test_pac_egress.py` as black-box checks | record which candidate meets each requirement; keep `pac.egress` only for a requirement Squid fails |
 | 2.5 | on the internal network: does `aardvark-dns` answer external names? Can the client reach the VM, `pac-stack`, or another internal network? | no external names; nothing but the proxy reachable |
-| 2.6 | cleanup: a check timing out, and a cancelled run (through Temporal) | the container is gone; the run reports it |
-| 2.7 | `podman kill pac-sandbox` during a check; let systemd restart it | the restarted worker reaps the leftover container |
-| 2.8 | reboot the VM during a check | after boot, no `pac.sandbox` container is left and the run's activity is retried or failed, not hung |
-| 2.9 | after stage 2: `podman ps -a`, `podman network ls`, `podman volume ls`, disk use | nothing left by the tests |
+| 2.6 | dispatch the timeout and cancellation fixture workflows through Temporal | timeout returns 124, Temporal records cancellation, and both containers are gone |
+| 2.7 | kill `pac-sandbox` during a Temporal-dispatched check and wait for the worker to restart | the check activity fails with a heartbeat timeout and the restarted worker removes any leftover container |
+| 2.8 | reboot during a Temporal-dispatched check, then resume the fixture workflow worker | the check activity fails with a heartbeat timeout and its container is gone |
+| 2.9 | after stage 2: `podman ps -a`, `podman network ls`, `podman volume ls`, disk use | no probe containers, networks or volumes remain |
 
 Closes, for the VM:
-- the network criterion, only with 2.3;
-- the cleanup behavior;
-- the choice of egress proxy, evidence only (Phase 2).
+- the offline network criterion (2.1). Repeat the probe on the deployment host.
+- the cleanup behavior (2.6–2.9).
+- evidence for choosing the Phase 2 egress proxy (2.4–2.5).
 
 ## Stage 3: a complete work-item run (once authentication is available)
 

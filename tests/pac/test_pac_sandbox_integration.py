@@ -150,6 +150,8 @@ def test_the_guard_checks_the_checkouts_source_and_options(runs, change, refusal
     if change == "source":
         args[args.index("pac-sandbox") + 2] = "/srv/elsewhere/run1/repo"  # the guard's HOST_CHECKOUT
     elif change == "options":
+        if os.statvfs(workdir).f_flag & os.ST_NOSUID:
+            pytest.skip("test checkout is on a nosuid filesystem; use --basetemp on a suid-capable mount")
         args[volume] = args[volume].replace(",nosuid,nodev", "")
     else:
         args[volume] += ",rslave"

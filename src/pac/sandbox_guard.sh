@@ -22,8 +22,14 @@ refuse() { printf 'pac-sandbox: refused to run the check: %s\n' "$1" >&2; exit 1
 has() { case ",$opts," in *,"$1",*) return 0 ;; esac; return 1; }
 need() { for o in "$@"; do has "$o" || refuse "$mp is not mounted $o ($opts)"; done; }
 rel="${w%/*}"; rel="${rel##*/}/${w##*/}"      # runs/<run>/<dir> -> <run>/<dir>
-seen_w= seen_s=
-while read -r _id _parent _dev root mp opts rest; do
+seen_w= seen_s= dev_mount= crun_null_dev=
+empty_dir() {
+  [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || refuse "$1 is not a readable directory"
+  for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if [ -e "$f" ] || [ -L "$f" ]; then refuse "$1 is not empty"; fi
+  done
+}
+while read -r _id _parent dev root mp opts rest; do
   case "$mp$root" in *\\*) refuse "a mount path with escaped characters: $mp" ;; esac
   case "$rest" in
     "- "*) rest=${rest#- } ;;
@@ -44,7 +50,7 @@ while read -r _id _parent _dev root mp opts rest; do
     /sys/fs/cgroup)
       case "$fs" in cgroup2|cgroup) ;; *) refuse "$mp is $fs" ;; esac; need ro ;;
     /dev)
-      [ "$fs" = tmpfs ] || refuse "/dev is $fs"; need nosuid ;;
+      [ "$fs" = tmpfs ] && [ "$root" = / ] || refuse "/dev is $fs $root"; need nosuid; dev_mount=$dev ;;
     /dev/pts)
       [ "$fs" = devpts ] || refuse "$mp is $fs" ;;
     /dev/mqueue)
@@ -53,11 +59,24 @@ while read -r _id _parent _dev root mp opts rest; do
       [ "$fs" = devtmpfs ] && [ "$root" = "/${mp#/dev/}" ] || refuse "$mp is $fs $root, not the device"; need nosuid ;;
     /dev/console)
       [ "$fs" = devpts ] || refuse "$mp is $fs, not a terminal" ;;
-    # Podman's masked paths: an empty read-only tmpfs, or /dev/null bound over a file.
-    /proc/acpi|/proc/kcore|/proc/keys|/proc/latency_stats|/proc/timer_list|/proc/timer_stats|/proc/sched_debug|\
-/proc/scsi|/proc/interrupts|/sys/firmware|/sys/fs/selinux|/sys/dev/block|/sys/devices/virtual/powercap)
+    # crun can bind its empty directory over these directories on a rootful host.
+    /proc/acpi|/proc/scsi|/sys/firmware|/sys/fs/selinux|/sys/dev/block|/sys/devices/virtual/powercap)
       need ro
-      case "$fs:$root" in tmpfs:/|devtmpfs:/null) ;; *) refuse "$mp masks with $fs $root" ;; esac ;;
+      case "$fs:$root" in
+        tmpfs:/|devtmpfs:/null) ;;
+        tmpfs:/crun/.empty-directory) need nosuid nodev; empty_dir "$mp" ;;
+        *) refuse "$mp masks with $fs $root" ;;
+      esac ;;
+    /proc/kcore|/proc/keys|/proc/latency_stats|/proc/timer_list|/proc/sched_debug|/proc/interrupts)
+      need ro
+      case "$fs:$root" in
+        tmpfs:/|devtmpfs:/null) ;;
+        tmpfs:/null)
+          need nosuid
+          [ -z "$crun_null_dev" ] || [ "$crun_null_dev" = "$dev" ] || refuse "$mp uses a different null device"
+          crun_null_dev=$dev ;;
+        *) refuse "$mp masks with $fs $root" ;;
+      esac ;;
     # Podman's read-only paths: the same proc subtree, bound read-only over itself.
     /proc/asound|/proc/bus|/proc/fs|/proc/irq|/proc/sys|/proc/sysrq-trigger)
       need ro
@@ -79,7 +98,6 @@ while read -r _id _parent _dev root mp opts rest; do
 done < /proc/self/mountinfo
 [ -n "$seen_w" ] || refuse "the checkout $w is not mounted"
 [ -n "$seen_s" ] || refuse "/run/secrets is not the empty tmpfs"
-for f in /run/secrets/* /run/secrets/.[!.]* /run/secrets/..?*; do
-  if [ -e "$f" ] || [ -L "$f" ]; then refuse "/run/secrets is not empty"; fi
-done
+[ -z "$crun_null_dev" ] || [ "$crun_null_dev" = "$dev_mount" ] || refuse "masked files do not use the container's /dev"
+empty_dir /run/secrets
 # The launcher appends: umask, HOME's directory, exec "$@".

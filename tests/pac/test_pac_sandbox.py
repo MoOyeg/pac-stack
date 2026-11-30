@@ -395,7 +395,7 @@ GOOD = [  # what a check's container showed under rootless Podman 5.4 (docs/phas
 ]
 
 
-def run_guard(tmp_path, lines, secrets_files=()):
+def run_guard(tmp_path, lines, secrets_files=(), mask_files=()):
     """The guard script, reading `lines` instead of its own mount table and a stand-in
     /run/secrets: (exit code, stderr). The command it execs is `true`."""
     table = tmp_path / "mountinfo"
@@ -404,9 +404,13 @@ def run_guard(tmp_path, lines, secrets_files=()):
     secrets.mkdir(exist_ok=True)
     for name in secrets_files:
         (secrets / name).write_text("x")
+    mask = tmp_path / "crun-mask"
+    mask.mkdir(exist_ok=True)
+    for name in mask_files:
+        (mask / name).write_text("x")
     script = (sandbox.MOUNT_GUARD.replace("/proc/self/mountinfo", str(table))
-              .replace("for f in /run/secrets/* /run/secrets/.[!.]* /run/secrets/..?*",
-                       f"for f in {secrets}/* {secrets}/.[!.]* {secrets}/..?*"))
+              .replace("empty_dir /run/secrets", f'empty_dir "{secrets}"')
+              .replace('empty_dir "$mp"', f'empty_dir "{mask}"'))
     done = subprocess.run(["sh", "-c", script, "pac-sandbox", W, H, "true"], capture_output=True, text=True,
                           env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")}, timeout=10)
     return done.returncode, done.stderr
@@ -416,12 +420,29 @@ def test_the_guard_accepts_the_mounts_podman_makes(tmp_path):
     assert run_guard(tmp_path, GOOD) == (0, "")
 
 
+def test_the_guard_accepts_root_podman_crun_masks(tmp_path):
+    # crun 1.29.1 on the Fedora 45 VM: the file masks share the container's /dev
+    # filesystem ID (0:6 in this fixture). The directory mask is from host /run.
+    lines = [line for line in GOOD if line.split()[4] not in {"/proc/acpi", "/proc/kcore", "/sys/firmware"}]
+    lines += [
+        "17 2 0:28 /crun/.empty-directory /proc/acpi ro,nosuid,nodev - tmpfs tmpfs rw",
+        "18 2 0:6 /null /proc/kcore ro,nosuid - tmpfs tmpfs rw",
+        "19 3 0:28 /crun/.empty-directory /sys/firmware ro,nosuid,nodev - tmpfs tmpfs rw",
+    ]
+    assert run_guard(tmp_path, lines) == (0, "")
+    code, err = run_guard(tmp_path, lines, mask_files=[".hidden"])
+    assert code == 126 and "crun-mask is not empty" in err
+
+
 @pytest.mark.parametrize("line, why", [
     ("30 1 0:30 / /etc/pki/x ro - xfs /dev/vda4 ro", "unexpected mount at /etc/pki/x"),
     ("30 3 0:30 /pac-secrets /sys/kernel/x ro,nosuid,nodev - tmpfs tmpfs rw", "unexpected mount at /sys/kernel/x"),
     ("30 3 0:30 / /sys/kernel/x ro,nosuid,nodev - tmpfs tmpfs rw", "unexpected mount at /sys/kernel/x"),
     ("30 2 0:2 /pac /proc/sys ro,nosuid - proc proc rw", "/proc/sys is proc /pac"),
     ("30 2 0:30 /secret /proc/acpi ro - tmpfs tmpfs ro", "/proc/acpi masks with tmpfs /secret"),
+    ("30 2 0:28 /crun/.empty-directory /proc/acpi rw,nosuid,nodev - tmpfs tmpfs rw", "is not mounted ro"),
+    ("30 2 0:28 /crun/.empty-directory /proc/acpi ro,nosuid - tmpfs tmpfs rw", "is not mounted nodev"),
+    ("30 2 0:28 /null /proc/kcore ro,nosuid - tmpfs tmpfs rw", "do not use the container's /dev"),
     ("30 6 253:4 /null /dev/null rw,nosuid - xfs /dev/vda rw", "/dev/null is xfs"),
     ("30 1 0:30 / /mnt shared:5 ro - tmpfs tmpfs ro", "not a private mount"),
     (f"30 1 253:4 /elsewhere/r1/repo {W} rw,nosuid,nodev - xfs /dev/vda4 rw", "the checkout comes from"),
@@ -438,6 +459,6 @@ def test_the_guard_refuses_what_it_does_not_expect(tmp_path, line, why):
 
 
 def test_the_guard_refuses_a_non_empty_secrets_dir_and_a_missing_checkout(tmp_path):
-    assert run_guard(tmp_path, GOOD, secrets_files=[".hidden"])[1].endswith("/run/secrets is not empty\n")
+    assert run_guard(tmp_path, GOOD, secrets_files=[".hidden"])[1].endswith("/secrets is not empty\n")
     code, err = run_guard(tmp_path, [g for g in GOOD if W not in g])
     assert code == 126 and "is not mounted" in err

@@ -270,6 +270,68 @@ def test_a_checkout_from_before_is_adopted_without_trusting_its_metadata(world, 
     assert git("--git-dir", str(remote), "rev-parse", f"{sha}~1") == attempt
 
 
+def test_legacy_adoption_retries_after_pointer_install_fails(world, monkeypatch):
+    dest = legacy_clone(world)
+    activities.secure_run_dir(dest.parent)
+    original = forge._point_at
+
+    def refuse(*_):
+        raise PermissionError("cannot install the pointer")
+
+    monkeypatch.setattr(forge, "_point_at", refuse)
+    with pytest.raises(PermissionError, match="cannot install the pointer"):
+        forge.changed_paths(dest)
+    assert not forge.git_dir(dest).exists()
+    assert (dest.parent / "git.legacy").is_dir()
+
+    monkeypatch.setattr(forge, "_point_at", original)
+    assert forge.changed_paths(dest) == ["src/new.py"]
+
+
+def test_legacy_adoption_retries_after_retire_fails(world, monkeypatch):
+    dest = legacy_clone(world)
+    activities.secure_run_dir(dest.parent)
+    original = Path.rename
+
+    def rename(path, target):
+        if path == dest / ".git":
+            raise PermissionError(13, "cannot retire this checkout")
+        return original(path, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    for _ in range(2):
+        with pytest.raises(forge.ForgeError, match="cannot retire this checkout"):
+            forge.changed_paths(dest)
+        assert not forge.git_dir(dest).exists()
+        assert (dest / ".git").is_dir()
+
+
+def test_legacy_adoption_checks_the_retired_directory_before_reading_it(world, monkeypatch):
+    from types import SimpleNamespace
+
+    dest = legacy_clone(world)
+    activities.secure_run_dir(dest.parent)
+    retired = dest.parent / "git.legacy"
+    original = Path.lstat
+
+    def lstat(path):
+        info = original(path)
+        if path == retired:
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=os.geteuid() + 1)
+        return info
+
+    def unexpected_git(*_args, **_kwargs):
+        pytest.fail("adoption invoked Git before accepting the legacy directory")
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(forge, "_git", unexpected_git)
+    for _ in range(2):
+        with pytest.raises(forge.ForgeError, match="owned by this worker"):
+            forge.changed_paths(dest)
+        assert not forge.git_dir(dest).exists()
+        assert retired.is_dir()
+
+
 def test_a_run_directory_from_before_is_closed_and_its_links_removed(tmp_path):
     base = tmp_path / "run1"
     base.mkdir()
@@ -429,14 +491,15 @@ def test_a_submodule_another_user_made_unreadable_fails_the_commit(world, tmp_pa
 
 
 def test_a_checkout_from_before_whose_git_someone_else_owns_is_refused(world, other_owner):
-    """Adoption reads the old .git through upload-pack, which keeps git's ownership check: a
-    .git an agent replaced with its own is an error, not a new trusted history."""
+    """PAC checks ownership before invoking Git, including on retry."""
     dest = legacy_clone(world)
     activities.secure_run_dir(dest.parent)
     other_owner(dest / ".git")
-    with pytest.raises(forge.ForgeError, match="safe.directory"):  # git's ownership refusal
-        forge.changed_paths(dest)
-    assert not forge.git_dir(dest).exists()
+    for _ in range(2):
+        with pytest.raises(forge.ForgeError, match="owned by this worker"):
+            forge.changed_paths(dest)
+        assert not forge.git_dir(dest).exists()
+        assert not (dest.parent / "git.adopting").exists()
 
 
 # ---- runs from before the sandbox: their checks are never run, wherever they are ----------------

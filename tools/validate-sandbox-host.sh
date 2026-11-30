@@ -135,7 +135,13 @@ grep -q "secrets=0" <<<"$out" && pass "no PAC credential in its environment" || 
 grep -qE "net=lo ?$" <<<"$out" && pass "network none: loopback only" || fail "network none: loopback only"
 grep -q "rootfs=read-only" <<<"$out" && pass "read-only root filesystem" || fail "read-only root filesystem"
 grep -q "secrets_entries=0" <<<"$out" && pass "/run/secrets is empty (no mounts.conf default mounts)" || fail "/run/secrets is empty (no mounts.conf default mounts)"
-grep -q "pac-sandbox: refused" <<<"$out" && fail "the mount guard refused the check: a mount Podman adds on this host is not expected" || pass "the mount guard accepts this host's container mounts"
+if grep -q "pac-sandbox: refused" <<<"$out"; then
+  fail "the mount guard refused the check: a mount Podman adds on this host is not expected"
+elif [[ "$(head -1 <<<"$out")" == 0 ]]; then
+  pass "the mount guard accepts this host's container mounts"
+else
+  fail "the check did not run successfully, so the mount guard was not validated"
+fi
 f=$RUNS_HOST/$ID/repo/made/file
 [[ "$(stat -c '%u:%g %a' "$f" 2>/dev/null)" == "2001:2000 644" ]] && pass "its write landed in the checkout as 2001:2000, 644" \
   || fail "its write landed as 2001:2000 644 (it is $(stat -c '%u:%g %a' "$f" 2>/dev/null))"
