@@ -331,17 +331,23 @@ Phase 1 is complete only when all of these hold:
       Evidence: "Deployment-host validation, 2026-11-28" below.
 - [ ] **Offline verification**: run the positive-control network probe with
       `pac_sandbox_network: none` on the disposable VM, then on the deployment host.
-- [ ] **No host default mounts on the deployment host.** The VM baseline failed with 16
-      failed checks because the guard refused crun's masks. Rerun
-      `tools/validate-sandbox-host.sh` with the revised guard on the VM, then repeat the
-      baseline on the deployment host. Run the sentinel mount probe on the VM after its
-      baseline passes.
+      Passed on the VM at `a47198d`
+      ([results](vm-validation-results-2026-11-30.md#rerun-at-a47198d)). The deployment host
+      is still pending.
+- [ ] **No host default mounts on the deployment host.** With the revised guard at
+      `a47198d`, the VM baseline passed 46/46. The sentinel `mounts.conf` probe was refused
+      with 126, and the baseline passed again after it. Next, repeat the baseline on the
+      deployment host.
 - [x] **No checks in the control worker**, for any run: runs on the old verify branch fail
       verify without running checks (below), whether or not they were drained.
-- [ ] **Temporal cleanup**: run the timeout, cancellation, worker-loss and reboot probes
-      on the disposable VM.
+- [x] **Temporal cleanup**: the timeout, cancellation, worker-loss and reboot probes
+      passed on the disposable VM at `a47198d`, with no containers left behind
+      ([results](vm-validation-results-2026-11-30.md#rerun-at-a47198d)).
 - [ ] **Full work-item run**: use disposable vendor accounts to validate signed-in implementation
       and independent review, scope enforcement, offline checks and restart recovery on the VM.
+      With Codex on the VM at `79d0200`, 3.2, 3.4 and 3.5 pass. In 3.5, recovery needed an
+      operator retry. 3.3 is not exercised: the agent never left its Scope. Claude is untested
+      ([results](vm-validation-results-2026-11-30.md#stage-3-results-at-79d0200)).
 
 What was built: `src/pac/sandbox.py` (the launcher), a third worker kind
 (`python -m pac.worker sandbox`) on the `pac-sandbox` task queue, the activities
@@ -558,9 +564,11 @@ nothing is migrated.
 
 **Still open for Phase 1** (deployment-dependent):
 
-- the offline network probe on the VM and deployment host;
-- the VM mount and Temporal cleanup probes, plus a deployment-host run of the updated validation script;
-- a full work-item run with signed-in CLIs.
+- the offline network probe on the deployment host (it passed on the VM at `a47198d`);
+- a deployment-host run of the updated validation script (the VM mount and Temporal cleanup
+  probes passed at `a47198d`);
+- a full work-item run with signed-in CLIs. This needs subscription logins: Codex is forced
+  to a ChatGPT login, and an API key is not a supported mode.
 
 ### Phase 1 closeout, part 2, and Phase 2 prerequisites, 2026-11-28
 
