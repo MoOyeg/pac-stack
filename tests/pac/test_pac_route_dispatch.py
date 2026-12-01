@@ -423,3 +423,30 @@ def test_an_admission_outage_is_waited_out_not_exhausted_in_a_minute(server_avai
         return await (await h.start([ARGON])).result()
     result = run(body, behaviours={ARGON: flaky})
     assert result.status == "ok" and calls["n"] == 6 and result.cooled == []
+
+
+# ---- a lost agent worker is not a provider failure ---------------------------------------------
+def test_a_lost_agent_worker_leaves_the_routes_health_alone(server_available):
+    """The agent worker stops heartbeating (restarted mid-attempt): the attempt ends in error for
+    an operator retry, but the router neither cools the route nor counts a failure."""
+    async def lost():
+        await asyncio.sleep(3600)      # no heartbeat: the 3-minute heartbeat timeout fires
+
+    async def body(env, h, launches):
+        result = await (await h.start([CODEX])).result()
+        assert result.status == "error"          # the run asks for a decision; nothing retries on its own
+        return await h.query("health")
+    health = run(body, behaviours={CODEX: lost})   # takes the real 3 minutes: no time skipping while it runs
+    assert CODEX not in health or (not health[CODEX]["cooling_until"] and health[CODEX]["failures"] == 0)
+
+
+def test_a_failing_agent_still_reports_a_provider_error(server_available):
+    async def broken():
+        raise ApplicationError("the CLI crashed", non_retryable=True)
+
+    async def body(env, h, launches):
+        result = await (await h.start([CODEX])).result()
+        assert result.status == "error"
+        return await h.query("health")
+    health = run(body, behaviours={CODEX: broken})
+    assert health[CODEX]["last_status"] == "error" and health[CODEX]["cooling_until"]
