@@ -39,7 +39,7 @@ The VM ran Git 2.56.1. The run started at 01:05 UTC on 2026-12-01 by the VM's cl
 | 2, rootless suite | Pass. 376 passed, 0 failed, 2 skipped: Playwright is not installed, and this host's `mounts.conf` has nothing in `/run/secrets` to mask. The Git ownership test now passes on Git 2.56.1. |
 | 3, host mounts | Pass, 46/46 checks. These include "the mount guard accepts this host's container mounts" and "/run/secrets is empty" for a check and for an agent. |
 | 4, injected `mounts.conf` entry | Pass. The check exited 126: `unexpected mount at /etc/pki/pac-vm-test`. No container remained. `/etc/containers/mounts.conf` was absent again afterwards, and the baseline rerun passed 46/46. |
-| 5, network `none` | Pass. The host reached its own listener on `192.168.4.91:18480` (HTTP 200). The check saw only loopback and got "Network is unreachable". |
+| 5, network `none` | Pass. The host reached a listener on its own IPv4 address, port 18480 (HTTP 200). The check saw only loopback and got "Network is unreachable". |
 | 6, timeout | Pass. The check exited 124 after 15 s, and no container remained. |
 | 6, cancellation | Pass. The workflow was canceled. The check's container was gone about 22 s later, within the 60 s window. |
 | 6, worker killed | Pass. The workflow ended with an activity heartbeat timeout. The restarted worker logged "removed 1 leftover container(s)". |
@@ -113,7 +113,7 @@ Evidence: `results/pac-vm-evidence-stage3-20261201T040916Z.tgz`, SHA-256
 |---|---|
 | 3.3 a change outside Scope (EX-5) | Pass, with a VM-only fixture implementer. A quadlet drop-in put `codex/a` on a derived image whose `codex` wrapper, for EX-5's implementer only, wrote the two in-scope files and also added a line to `README.md`. Every other call went to the real Codex. The wrapper is `results/stage3-3.3-codex-fixture.sh` in the archive. Verify reported "outside scope: README.md" and "checks not run: the change must be within Scope first". The item went back to the implementer twice (revise-1, revise-2), and every verify refused. No review ran, no check container started and no pull request was opened. After three rounds the run blocked for an owner decision. The drop-in and the image were removed afterwards. |
 | 3.5 classification | This is recovery with operator intervention. Since `4dec49a`, a heartbeat timeout (a lost agent worker) leaves the route's health unchanged. The attempt still ends in error and waits for an operator retry, until PAC can establish that the interrupted attempt has stopped. A real CLI failure still cools the route. |
-| 3.6 sign out | Done. `codex logout` printed "Successfully logged out", `codex login status` printed "Not logged in", and `agent-home/.codex/auth.json` is gone. The VM itself is not yet destroyed. |
+| 3.6 sign out | Done. `codex logout` printed "Successfully logged out", `codex login status` printed "Not logged in", and `agent-home/.codex/auth.json` is gone. The VM was destroyed after the sign-off, on 2026-12-01. |
 
 Found and fixed during the follow-up:
 - `4dec49a` imported Temporal's `TimeoutError`, which shadowed the builtin `TimeoutError` that

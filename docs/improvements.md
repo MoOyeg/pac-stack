@@ -17,7 +17,7 @@ This plan began with the repository review dated 2026-11-23.
   intervention. Tekton was disabled. [VM results](vm-validation-results-2026-11-30.md)
 - **Rollout gates:** each separate deployment host passes the mount and offline network
   checks before it takes work. A Claude route needs its own Stage 3 run before it is enabled.
-  Destroy the VM ([cleanup](vm-handoff.md#cleanup-only-after-step-9s-archive-is-verified-off-the-vm)).
+  The disposable VM was destroyed on 2026-12-01 after its evidence was archived.
 - **Phase 2's runtime evaluation gate** is decided provisionally (owner review,
   2026-11-28): PAC's Podman launcher is the Phase 2 runtime, and OpenShell v0.1.10 is not
   selected on current evidence. The tightened design is in
