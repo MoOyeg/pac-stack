@@ -18,11 +18,13 @@ Tmpfs=/tmp:rw,size={{ pac_agent_tmp_size }},mode=1777
 # Empty and read-only: in its place Podman's mounts.conf would put the host's default mounts
 # (on RHEL the subscription certificate and its private key) where agent commands can read them.
 Tmpfs=/run/secrets:ro,size=4k,mode=0755
+{% if pac_routes[route.split('/')[:2] | join('/')].cli == 'codex' %}
 # Codex runs each command in its own bubblewrap sandbox (read-only for a reviewer, the
 # workspace only for an implementer). bwrap mounts a devpts, which container_t forbids;
-# container_engine_t allows it and keeps the container's MCS categories. The check
-# containers stay container_t.
+# container_engine_t allows it and keeps the container's MCS categories. Only Codex pools
+# get it: the other CLIs' pools and the check containers stay container_t.
 SecurityLabelType=container_engine_t
+{% endif %}
 PodmanArgs=--umask=0002 --pids-limit={{ pac_agents_tasks_max }}
 Exec=python -m pac.worker agent --routes /etc/pac/routes.yaml --pool {{ route }}
 

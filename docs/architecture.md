@@ -19,7 +19,7 @@ PAC's run state, so a restart loses nothing, and every run appears in the Tempor
 | Container | User | Holds | Reaches |
 |---|---|---|---|
 | `pac-control-worker` | `pac` (2000) | the OpenProject API key, the publisher's git credentials | Temporal, OpenProject, Gitea, the Tekton Dashboard |
-| `pac-agent-<cli>-<account>-<pool>` | `agent` (2001), SELinux `container_engine_t` (Codex's bubblewrap sandbox mounts a devpts, which `container_t` forbids; MCS separation stays) | the agent CLIs' logins only | Temporal, the CLI vendors |
+| `pac-agent-<cli>-<account>-<pool>` | `agent` (2001); SELinux `container_t`, or `container_engine_t` for Codex pools (Codex's bubblewrap sandbox mounts a devpts, which `container_t` forbids; MCS separation stays) | the agent CLIs' logins only | Temporal, the CLI vendors |
 | `pac-control-api` | `pac-control` (2002) | session key, token hashes | Temporal (route commands only) |
 | `pac-repo-sync` (timer) | `pac` | the reader's git credentials | Gitea |
 | `pac-sandbox` | root, no capabilities, not SELinux-confined (`spc_t`: a confined container can't reach Podman's socket) | the host's Podman socket, nothing of PAC's | Temporal, Podman |
