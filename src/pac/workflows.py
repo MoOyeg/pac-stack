@@ -14,7 +14,8 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy, SearchAttributeKey
-from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError, TimeoutError, TimeoutType
+from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError, TimeoutType
+from temporalio.exceptions import TimeoutError as TemporalTimeout  # not the builtin TimeoutError the waits catch
 
 with workflow.unsafe.imports_passed_through():
     from pac import activities, summary, verify
@@ -110,6 +111,12 @@ class RunResult:
     rounds: int = 0
     detail: str = ""
     ci_class: str = ""  # pending | passed | regression | shared | infrastructure | inconclusive | none
+
+
+def worker_lost(exc: ActivityError) -> bool:
+    """The activity's heartbeat stopped: its agent worker was restarted, killed or lost with
+    its host. Every other failure is the attempt's own (the CLI, the provider)."""
+    return isinstance(exc.cause, TemporalTimeout) and exc.cause.type == TimeoutType.HEARTBEAT
 
 
 @workflow.defn
@@ -288,10 +295,10 @@ class Attempt:
                 result: activities.AgentResult = await handle
             except ActivityError as exc:
                 detail = str(exc.cause or exc)[:400]
-                # A heartbeat timeout is the agent worker lost (restarted, killed, host down), not
-                # the provider failing: the route's health is left as it was. The attempt still
-                # ends in error, so an operator retries once the interrupted one has stopped.
-                lost = isinstance(exc.cause, TimeoutError) and exc.cause.type == TimeoutType.HEARTBEAT
+                # A lost agent worker is not the provider failing: the route's health is left as
+                # it was. The attempt still ends in error, so an operator retries once the
+                # interrupted one has stopped.
+                lost = worker_lost(exc)
                 if workflow.patched("failover-on-error") and not (lost and workflow.patched("worker-loss-not-provider")):
                     await self._report(cand.route, "error", detail)
                 if queue:
