@@ -71,14 +71,17 @@ async def _sync_inventory(client, routes):
     """Sync at start, then keep checking: a Router that was recreated has no inventory (and no
     controls); dispatch holds until this puts the inventory back."""
     handle = client.get_workflow_handle("pac-router")
+    needed = True   # at start always: routes.yaml may have changed since the router last synced
     while True:
         try:
-            try:
-                needed = (await handle.query("route_state")).get("inventory") is None
-            except Exception:  # noqa: BLE001 - no router yet
-                needed = True
+            if not needed:
+                try:
+                    needed = (await handle.query("route_state")).get("inventory") is None
+                except Exception:  # noqa: BLE001 - no router yet
+                    needed = True
             if needed:
                 synced = await activities.sync_router_inventory(client, routes)
+                needed = False
                 log.info("router inventory synced: %s routes, historical: %s", synced["routes"],
                          ", ".join(synced["historical"]) or "none")
         except Exception:  # noqa: BLE001

@@ -481,3 +481,45 @@ def test_credentials_are_references_resolved_by_the_launcher(tmp_path):
     path.write_text(yaml.safe_dump(aliased))
     with pytest.raises(ValueError, match="configured twice"):
         config.load_routes(path)
+
+
+def test_the_control_worker_syncs_the_route_inventory_at_every_start(monkeypatch):
+    """A router that kept its inventory from the last deploy still learns a route added since."""
+    import asyncio
+
+    from pac import activities, worker
+
+    state = {"inventory": {"codex/a/default": {}}}     # the previous deploy's routes
+
+    class Handle:
+        async def query(self, name):
+            return state
+
+    class Client:
+        def get_workflow_handle(self, wid):
+            return Handle()
+
+    synced = []
+
+    async def fake_sync(client, routes):
+        synced.append(routes)
+        return {"routes": 2, "historical": []}
+
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(activities, "sync_router_inventory", fake_sync)
+    monkeypatch.setattr(worker.asyncio, "sleep", fake_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(worker._sync_inventory(Client(), "routes"))
+    assert synced == ["routes"]          # once at start, not again while the inventory is present
+
+    state["inventory"] = None             # a recreated router: synced again
+    sleeps.clear()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(worker._sync_inventory(Client(), "routes"))
+    assert synced == ["routes", "routes", "routes", "routes"]
