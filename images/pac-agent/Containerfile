@@ -5,8 +5,9 @@ FROM ${PAC_IMAGE}
 USER root
 RUN dnf -y install --setopt=install_weak_deps=False \
         bash coreutils diffutils file gcc gcc-c++ gzip jq make nodejs npm patch python3-devel python3-pip \
-        ripgrep sed tar unzip which xz curl-minimal \
+        ripgrep sed tar unzip which xz curl-minimal bubblewrap \
     && dnf clean all && rm -rf /var/cache/dnf
+# bubblewrap: Codex's per-command sandbox (see pac-agent.container.j2 for the SELinux type).
 # The CLIs are installed root-owned in /opt/pac-cli/bin: the agent can run them but not
 # change them. They don't update themselves (DISABLE_AUTOUPDATER); rebuild the image to
 # update (the deployer does when pac_cli_refresh is set). Logins live in the agent's home

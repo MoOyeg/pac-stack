@@ -8,6 +8,23 @@ attempt_scratch_gb: {{ pac_attempt_scratch_gb }}
 free_floor_gb: {{ pac_free_floor_gb }}
 agent_timeout: {{ pac_agent_timeout }}
 reviewer_timeout: {{ pac_reviewer_timeout }}
+check_timeout: {{ pac_check_timeout }}
+# The sandbox worker's settings; the other workers ignore this section.
+sandbox:
+  image: {{ pac_sandbox_image }}
+  runs_host_dir: {{ stack_root }}/pac/runs
+  network: {{ 'pac-sandbox' if pac_sandbox_network == 'isolated' else 'none' }}
+{% if pac_sandbox_network == 'isolated' %}
+  # isolated reaches the host's listeners: an acknowledged exposure, not isolation.
+  host_exposure_acknowledged: {{ pac_sandbox_network_accept_host_exposure | bool | lower }}
+{% endif %}
+  user: "2001:2000"
+  memory: {{ pac_sandbox_memory }}
+  pids: {{ pac_sandbox_pids }}
+  tmp_size: {{ pac_agent_tmp_size }}
+  cgroup_parent: pac-agents.slice
+  podman: podman-remote
+  concurrency: {{ pac_sandbox_concurrency }}
 search_attributes: {{ enable_temporal | lower }}
 git:
   author: {{ pac_git_author | to_json }}

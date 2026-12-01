@@ -1,0 +1,38 @@
+# Managed by pac-stack.
+[Unit]
+Description=PAC sandbox worker: an item's Checks, each in a disposable container (no credentials; holds the Podman socket)
+After=network-online.target podman.socket{{ ' pac-temporal.service' if enable_temporal else '' }}
+Requires=podman.socket
+
+[Container]
+ContainerName=pac-sandbox
+{% include '_pac.j2' %}
+
+# The host's Podman API: this worker starts and removes the check containers through it, and
+# that is its only privilege. What it starts gets the run's checkout and nothing of this:
+# not the socket, not this network, not a credential (pac.sandbox).
+Volume=/run/podman/podman.sock:/run/podman/podman.sock
+Environment=CONTAINER_HOST=unix:///run/podman/podman.sock
+# SELinux forbids a confined container (container_t) to connect to Podman's socket, and
+# relabelling the socket doesn't change that; this one container runs unconfined (spc_t).
+# It is root-equivalent through the socket anyway. The check containers it starts are
+# labelled and confined as usual (container_t).
+SecurityLabelDisable=true
+# The runs directory, read-only: before a checkout is mounted into a check's container, the
+# worker checks no one but the control worker can have put it there (Sandbox.verify_source).
+Volume={{ stack_root }}/pac/runs:/var/lib/pac/runs:ro,z
+Environment=HOME=/tmp
+User=0
+Group=0
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+Tmpfs=/tmp:rw,size=64m,mode=1777
+Exec=python -m pac.worker sandbox --routes /etc/pac/routes.yaml
+
+[Service]
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

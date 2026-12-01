@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 pytest.importorskip("temporalio")
 from temporalio import activity  # noqa: E402
-from temporalio.exceptions import ApplicationError  # noqa: E402
+from temporalio.exceptions import ActivityError, ApplicationError  # noqa: E402
 from temporalio.service import RPCError, RPCStatusCode  # noqa: E402
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment  # noqa: E402
 from temporalio.worker import Worker  # noqa: E402
@@ -423,3 +423,57 @@ def test_an_admission_outage_is_waited_out_not_exhausted_in_a_minute(server_avai
         return await (await h.start([ARGON])).result()
     result = run(body, behaviours={ARGON: flaky})
     assert result.status == "ok" and calls["n"] == 6 and result.cooled == []
+
+
+# ---- a lost agent worker is not a provider failure ---------------------------------------------
+def test_only_a_heartbeat_timeout_counts_as_a_lost_worker():
+    """A lost agent worker (restarted mid-attempt) leaves the route's health alone; the attempt
+    still ends in error for an operator retry. Any other failure is reported as the route's."""
+    from temporalio.exceptions import TimeoutError as TemporalTimeout
+    from temporalio.exceptions import TimeoutType
+
+    from pac.workflows import worker_lost
+
+    def failed(cause):
+        exc = ActivityError("activity failed", scheduled_event_id=1, started_event_id=2, identity="w",
+                            activity_type="run_agent", activity_id="1", retry_state=None)
+        exc.__cause__ = cause
+        return exc
+
+    def timeout(kind):
+        return TemporalTimeout("timeout", type=kind, last_heartbeat_details=[])
+
+    assert worker_lost(failed(timeout(TimeoutType.HEARTBEAT)))
+    assert not worker_lost(failed(timeout(TimeoutType.START_TO_CLOSE)))     # the CLI ran too long
+    assert not worker_lost(failed(ApplicationError("the CLI crashed")))
+
+
+def test_a_failing_agent_still_reports_a_provider_error(server_available):
+    async def broken():
+        raise ApplicationError("the CLI crashed", non_retryable=True)
+
+    async def body(env, h, launches):
+        result = await (await h.start([CODEX])).result()
+        assert result.status == "error"
+        return await h.query("health")
+    health = run(body, behaviours={CODEX: broken})
+    assert health[CODEX]["last_status"] == "error" and health[CODEX]["cooling_until"]
+
+
+def test_a_lost_agent_worker_waits_for_the_operator_and_cools_nothing(server_available):
+    """Two eligible routes; the first one's agent worker goes silent. The attempt ends in error
+    for an operator retry: the second route never starts (the interrupted CLI may still be
+    running in the checkout), and neither route is cooled or counted as failing."""
+    async def lost():
+        await asyncio.sleep(30)        # no heartbeat
+
+    async def body(env, h, launches):
+        params = dataclasses.replace(attempt_params([CODEX, CLAUDE]), heartbeat_seconds=2)
+        handle = await env.client.start_workflow(Attempt.run, params, id="lost-1", task_queue=CONTROL_QUEUE)
+        result = await handle.result()
+        assert result.status == "error" and result.route == CODEX and result.tried == [CODEX]
+        assert launches == []          # CLAUDE was eligible and never launched
+        return await h.query("health")
+    health = run(body, behaviours={CODEX: lost})
+    for route in (CODEX, CLAUDE):
+        assert route not in health or (not health[route]["cooling_until"] and health[route]["failures"] == 0)

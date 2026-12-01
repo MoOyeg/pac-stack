@@ -3,11 +3,15 @@
   python -m pac.worker control --routes routes.yaml --apps apps/      (as the credentials user)
   python -m pac.worker agent --routes routes.yaml --pool claude/a/standard [--pool ...]
                                                                        (as the agent user)
+  python -m pac.worker sandbox --routes routes.yaml                    (no credentials; reaches
+                                                                        Podman: CONTAINER_HOST)
 
 The control worker hosts the workflows and the control activities; an agent worker hosts
-run_agent for one or more pools, each with the pool's slot cap. Tracker settings come from
-the environment: PAC_OPENPROJECT_URL, PAC_OPENPROJECT_API_KEY, PAC_OPENPROJECT_PROJECT,
-PAC_OWNER_ID, PAC_OWNER_NAME, PAC_GITEA_PUBLISHER_CREDENTIALS, PAC_GROUP.
+run_agent for one or more pools, each with the pool's slot cap; the sandbox worker hosts
+run_checks and puts each check in a container of its own (pac.sandbox, routes.yaml
+`sandbox:`). Tracker settings come from the environment: PAC_OPENPROJECT_URL,
+PAC_OPENPROJECT_API_KEY, PAC_OPENPROJECT_PROJECT, PAC_OWNER_ID, PAC_OWNER_NAME,
+PAC_GITEA_PUBLISHER_CREDENTIALS, PAC_GROUP.
 """
 
 from __future__ import annotations
@@ -22,8 +26,9 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from pac import activities
-from pac.config import CONTROL_QUEUE, load_apps, load_routes
+from pac.config import CONTROL_QUEUE, SANDBOX_QUEUE, load_apps, load_routes
 from pac.router import Router
+from pac.sandbox import Sandbox
 from pac.workflows import Attempt, Intake, WorkItemRun
 
 log = logging.getLogger("pac.worker")
@@ -42,6 +47,8 @@ async def control(routes, apps_dir):
         owner_id=int(os.environ["PAC_OWNER_ID"]) if os.environ.get("PAC_OWNER_ID") else None,
         owner_name=os.environ.get("PAC_OWNER_NAME", ""),
     )
+    # Only this worker writes the runs directory itself (pac.forge: the checkouts' git metadata).
+    activities.secure_runs_dir(routes.runs_dir)
     client = await Client.connect(routes.temporal_address, namespace=routes.namespace)
     activities.configure(config, client)
     log.info("control worker on %s (%s), apps: %s", CONTROL_QUEUE, routes.temporal_address, ", ".join(apps))
@@ -64,14 +71,17 @@ async def _sync_inventory(client, routes):
     """Sync at start, then keep checking: a Router that was recreated has no inventory (and no
     controls); dispatch holds until this puts the inventory back."""
     handle = client.get_workflow_handle("pac-router")
+    needed = True   # at start always: routes.yaml may have changed since the router last synced
     while True:
         try:
-            try:
-                needed = (await handle.query("route_state")).get("inventory") is None
-            except Exception:  # noqa: BLE001 - no router yet
-                needed = True
+            if not needed:
+                try:
+                    needed = (await handle.query("route_state")).get("inventory") is None
+                except Exception:  # noqa: BLE001 - no router yet
+                    needed = True
             if needed:
                 synced = await activities.sync_router_inventory(client, routes)
+                needed = False
                 log.info("router inventory synced: %s routes, historical: %s", synced["routes"],
                          ", ".join(synced["historical"]) or "none")
         except Exception:  # noqa: BLE001
@@ -92,9 +102,21 @@ async def agent(routes, pool_names):
     await asyncio.gather(*(w.run() for w in workers))
 
 
+async def sandbox(routes):
+    sb = Sandbox.from_routes(routes)
+    client = await Client.connect(routes.temporal_address, namespace=routes.namespace)
+    activities.configure_sandbox(sb)
+    left = sb.reap()  # containers of checks the previous worker didn't live to finish
+    log.info("sandbox worker on %s: image %s, %s, %d at once; removed %d leftover container(s)",
+             SANDBOX_QUEUE, sb.image, sb.isolation(), sb.concurrency, len(left))
+    worker = Worker(client, task_queue=SANDBOX_QUEUE, activities=activities.SANDBOX_ACTIVITIES,
+                    activity_executor=ThreadPoolExecutor(sb.concurrency), max_concurrent_activities=sb.concurrency)
+    await worker.run()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("kind", choices=["control", "agent"])
+    parser.add_argument("kind", choices=["control", "agent", "sandbox"])
     parser.add_argument("--routes", required=True)
     parser.add_argument("--apps", help="directory of app contracts (control)")
     parser.add_argument("--pool", action="append", default=[], help="cli/account/pool (agent)")
@@ -105,6 +127,8 @@ def main(argv=None):
         if not args.apps:
             parser.error("--apps is required for the control worker")
         asyncio.run(control(routes, args.apps))
+    elif args.kind == "sandbox":
+        asyncio.run(sandbox(routes))
     else:
         if not args.pool:
             parser.error("--pool is required for an agent worker")

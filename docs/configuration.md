@@ -129,10 +129,58 @@ resume one.
 | `pac_agent_tmp_size` | `2G` | each agent container's private `/tmp` |
 | `pac_attempt_scratch_gb` | 20 | an attempt's checkout and scratch space, past which it is stopped |
 | `pac_free_floor_gb` | 15 | free disk the attempts must leave |
+| `pac_sandbox_network` | `none` | the check containers' network: keep `none`; `isolated` (below) is not ready for use |
+| `pac_sandbox_network_accept_host_exposure` | `false` | the deploy refuses `isolated` unless this is `true` (below) |
+| `pac_sandbox_image` | `images.pac_agent` | the image the checks run in (it has the build toolchain) |
+| `pac_sandbox_memory` / `pac_sandbox_pids` | `4G` / 1024 | limits of each check's container |
+| `pac_sandbox_concurrency` | 4 | checks running at once, across all runs |
+| `pac_check_timeout` | 1800 | seconds each check may take |
 | `pac_intake_minutes` | 5 | how often Intake looks for ticked items (0 turns it off) |
 | `pac_mirror_sync_minutes` | 10 | how often the read-only mirrors are fetched |
 | `pac_git_author` | `pac <pac@stack_host>` | author of PAC's commits |
 | `pac_control_users` | `[{actor: owner, role: owner}]` | Routes panel users (roles `reader`, `operator`, `owner`) |
+
+## The check sandbox
+
+An item's Checks are commands from the repository and the work item, so PAC runs each one in
+a disposable container of its own, started by the `pac-sandbox` worker ([architecture.md](architecture.md#containers-and-users)).
+The container has the run's checkout, a read-only root filesystem, a `/tmp` of
+`pac_agent_tmp_size`, no capabilities, the memory and pids limits above, and this
+environment: `LANG`, `HOME=/tmp/home`, `TMPDIR=/tmp`, `PAC_SANDBOX=1` and the image's `PATH`.
+Nothing of the control worker's reaches it. Its `/run/secrets` is an empty, read-only tmpfs:
+Podman's `mounts.conf` otherwise puts the host's default mounts there in every container (on
+RHEL, `/usr/share/rhel/secrets`: the subscription certificate and its private key). The agent
+containers get the same empty `/run/secrets`. Before the check's command, the container's
+first process (`src/pac/sandbox_guard.sh`, run as `--entrypoint /bin/sh`) reads its own mount
+table. It refuses to run the check (exit 126, "refused to run the check") unless every mount
+is one PAC expects, by destination, filesystem, source and options:
+- the checkout, from its run directory, `nosuid,nodev`;
+- `/run/secrets` as that empty tmpfs;
+- the mounts Podman sets up for every container;
+- all of them private, so nothing mounted on the host later can appear inside.
+
+`sandbox.environment` may not set dynamic-loader or shell-startup variables (`LD_*`,
+`BASH_ENV`, `ENV`, `IFS`, …). So a `mounts.conf` entry aimed
+at another path stops every check instead of reaching it. The agent containers have no such
+guard yet, and `tools/validate-sandbox-host.sh` reports such an entry.
+
+`pac_sandbox_network` decides what a check can reach:
+
+| Value | A check reaches | Use when |
+|---|---|---|
+| `none` (default) | nothing: the container has no network interface but loopback | the checks run on what the checkout has (vendored or image-provided dependencies) |
+| `isolated` | network destinations reachable from the host, including its published ports and potentially off-host private services | experimental, with explicit exposure acknowledgement |
+
+Use `none` for supported verification. The `isolate=strict` setting separates the
+sandbox from other Podman networks. Published host ports can still be reachable, and
+this setting does not restrict egress to dependency destinations. The deploy refuses
+`isolated` unless `pac_sandbox_network_accept_host_exposure: true`. The flag is rendered
+into `routes.yaml` as `sandbox.host_exposure_acknowledged`, and the worker reports the
+acknowledged exposure at startup.
+
+Preinstall or vendor dependencies for offline checks. For dependencies fetched from a
+private package index, use credentials in the trusted dependency-fetch step and keep
+them out of the resulting image and the check's environment.
 
 ## Tracker names
 

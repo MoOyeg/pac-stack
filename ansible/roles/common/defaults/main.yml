@@ -136,6 +136,19 @@ pac_agents_tasks_max: 4096
 pac_agent_tmp_size: 2G
 pac_attempt_scratch_gb: 20
 pac_free_floor_gb: 15
+# The check sandbox: each of an item's Checks runs in a disposable container of its own, with
+# only the run's checkout (docs/architecture.md). Its network: keep none. isolated (the
+# pac-sandbox Podman network: no other container of the stack, but the internet and the
+# host's published ports) is incomplete until host addresses are blocked from it and that is
+# tested on the deployment host (docs/configuration.md). The deploy refuses isolated unless
+# pac_sandbox_network_accept_host_exposure is also true.
+pac_sandbox_network: none
+pac_sandbox_network_accept_host_exposure: false
+pac_sandbox_image: "{{ images.pac_agent }}"   # has the build toolchain the checks need
+pac_sandbox_memory: 4G                        # per check
+pac_sandbox_pids: 1024                        # per check
+pac_sandbox_concurrency: 4                    # checks at once, across all runs
+pac_check_timeout: 1800                       # seconds per check
 # Tracker names, when an existing project uses different ones (pac.tracker.DEFAULT_*).
 pac_tracker: {}
 pac_mirror_sync_minutes: 10

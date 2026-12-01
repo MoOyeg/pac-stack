@@ -1,6 +1,7 @@
 """WorkItemRun end to end on Temporal's time-skipping test server, with fake activities:
-quota failover between routes, the reviewer on another login, GO → publish → CI, and the
-owner-decision path. Skipped when the test server cannot start (it is downloaded on first use).
+quota failover between routes, the reviewer on another login, the checks on the sandbox queue
+after a clean scope check, GO → publish → CI, and the owner-decision path. Skipped when the
+test server cannot start (it is downloaded on first use).
 """
 
 import asyncio
@@ -20,7 +21,7 @@ from temporalio.worker import Worker  # noqa: E402
 
 from pac import activities as acts  # noqa: E402
 from pac import verify  # noqa: E402
-from pac.config import CONTROL_QUEUE, pool_queue  # noqa: E402
+from pac.config import CONTROL_QUEUE, SANDBOX_QUEUE, pool_queue  # noqa: E402
 from pac.workflows import Attempt, RouteCandidate, RunParams, WorkItemRun  # noqa: E402
 
 ITEM = acts.Item(wp_id=1, work_item="EX-1", subject="S", description="### Next step\nPlan only. Do it.",
@@ -36,13 +37,23 @@ REVIEWERS = [RouteCandidate("codex/a/default", "codex", "a", "luna")]
 CI_PASSED = {"state": "success", "class": "passed"}
 
 
-def make_fakes(calls, review_report, ci=CI_PASSED, fake_gate=True):
+CLEAN = verify.VerifyResult(changed=["docs/p/PLAN.md"], violations=[])
+
+
+def make_fakes(calls, review_report, ci=CI_PASSED, fake_gate=True, scope=None):
+    """scope(call_number) -> VerifyResult for each verify_scope call (clean by default)."""
     def fake(name, fn):
         @activity.defn(name=name)
         def _f(args=None):
             calls.append(name if not isinstance(args, dict) or "stage" not in args else f"{name}:{args['stage']}")
             return fn(args)
         return _f
+
+    scopes = {"n": 0}
+
+    def verify_scope(a):
+        scopes["n"] += 1
+        return scope(scopes["n"]) if scope else CLEAN
 
     fakes = [
         fake("tracker_read", lambda a: ITEM), fake("tracker_claim", lambda a: {"claimed": True, "reason": ""}),
@@ -51,9 +62,8 @@ def make_fakes(calls, review_report, ci=CI_PASSED, fake_gate=True):
         fake("tracker_finish", lambda a: calls.extend([("finish", a.get("readiness")),
                                                        ("finish_decision", a.get("decision_needed"))])),
         fake("tracker_attach", lambda a: None), fake("prepare", lambda a: PREPARED),
-        fake("write_prompt", lambda a: f"/p/{a['stage']}.md"),
-        fake("run_verify", lambda a: verify.VerifyResult(changed=["docs/p/PLAN.md"], violations=[],
-                                                        checks=[verify.CheckResult(["true"], 0, "")])),
+        fake("write_prompt", lambda a: calls.append(("prompt", a["stage"], a.get("findings") or "")) or f"/p/{a['stage']}.md"),
+        fake("verify_scope", verify_scope),
         fake("commit_push", lambda a: "b" * 40),
         fake("publish", lambda a: {"number": 9, "url": "http://pr/9", "existing": False}),
         fake("ci_status", lambda a: "success"),
@@ -76,17 +86,24 @@ def make_fakes(calls, review_report, ci=CI_PASSED, fake_gate=True):
             return acts.AgentResult(status="quota", detail="usage limit")
         return acts.AgentResult(status="ok", message=f"report {p.stage}\nDISPOSITION: GO")
 
-    return fakes, run_agent
+    @activity.defn(name="run_checks")
+    def run_checks(a: dict) -> list[verify.CheckResult]:
+        calls.append(("run_checks", a["stage"], a["run_id"], a["workdir"], a["checks"], a["timeout"]))
+        return [verify.CheckResult(list(c), 0, "") for c in a["checks"]]
+
+    return fakes, run_agent, run_checks
 
 
-async def run_one(calls, review_report, params, ci=CI_PASSED):
-    fakes, run_agent = make_fakes(calls, review_report, ci)
+async def run_one(calls, review_report, params, ci=CI_PASSED, scope=None):
+    fakes, run_agent, run_checks = make_fakes(calls, review_report, ci, scope=scope)
     async with await WorkflowEnvironment.start_time_skipping() as env:
         control = Worker(env.client, task_queue=CONTROL_QUEUE, workflows=[WorkItemRun, Attempt], activities=fakes,
                          activity_executor=ThreadPoolExecutor(4))
         pools = [Worker(env.client, task_queue=pool_queue(q), activities=[run_agent])
                  for q in ("agy/a/gemini", "claude/a/standard", "codex/a/default")]
-        async with control, pools[0], pools[1], pools[2]:
+        sandbox = Worker(env.client, task_queue=SANDBOX_QUEUE, activities=[run_checks],
+                         activity_executor=ThreadPoolExecutor(2))
+        async with control, pools[0], pools[1], pools[2], sandbox:
             handle = await env.client.start_workflow(WorkItemRun.run, params, id="pac/r/EX-1", task_queue=CONTROL_QUEUE,
                                                      static_summary="EX-1 — S")
             result = await handle.result()
@@ -125,6 +142,50 @@ def test_go_path_publishes_and_marks_review_ready(server_available):
     assert memo["pull_request"] == "http://pr/9" and memo["ci"] == "success" and memo["agent"] == "coordinator"
 
 
+def test_checks_run_in_the_sandbox_between_two_scope_checks(server_available):
+    calls = []
+    go = lambda report: {"disposition": "GO", "verdicts": {"EC-1": ["MET", "ok"]}, "problem": None}  # noqa: E731
+    result = asyncio.run(run_one(calls, go, RunParams(wp_id=1, repository="r", by_hand=True, check_timeout=600,
+                                                      implementer_routes=ROUTES, reviewer_routes=REVIEWERS)))
+    assert result.outcome == "accepted"
+    checks = [c for c in calls if isinstance(c, tuple) and c[0] == "run_checks"]
+    assert checks == [("run_checks", "implement", checks[0][2], "/w", [["true"]], 600)]
+    names = [c if isinstance(c, str) else c[0] for c in calls]
+    i = names.index("run_checks")
+    assert names[i - 1] == "verify_scope" and names[i + 1] == "verify_scope" and names[i + 2] == "commit_push"
+
+
+def test_a_change_outside_scope_skips_the_checks_and_goes_back_to_the_implementer(server_available):
+    calls = []
+    go = lambda report: {"disposition": "GO", "verdicts": {"EC-1": ["MET", "ok"]}, "problem": None}  # noqa: E731
+    outside = verify.VerifyResult(changed=["docs/p/PLAN.md", "src/x.py"], violations=["src/x.py"])
+    # The first scope check (after implement) finds a path outside Scope; every later one is clean.
+    result = asyncio.run(run_one(calls, go, RunParams(wp_id=1, repository="r", by_hand=True,
+                                                      implementer_routes=ROUTES, reviewer_routes=REVIEWERS),
+                                 scope=lambda n: outside if n == 1 else CLEAN))
+    assert result.outcome == "accepted"
+    names = [c if isinstance(c, str) else c[0] for c in calls]
+    revise = next(i for i, n in enumerate(names) if n.startswith("run_agent:revise-1:"))
+    assert names.count("run_checks") == 1 and names.index("run_checks") > revise
+    findings = next(c[2] for c in calls if isinstance(c, tuple) and c[0] == "prompt" and c[1] == "revise-1")
+    assert "outside scope: src/x.py" in findings and "checks not run" in findings
+
+
+def test_a_check_that_changes_paths_outside_scope_fails_verification(server_available):
+    calls = []
+    go = lambda report: {"disposition": "GO", "verdicts": {"EC-1": ["MET", "ok"]}, "problem": None}  # noqa: E731
+    dirty = verify.VerifyResult(changed=["docs/p/PLAN.md", "build/out"], violations=["build/out"])
+    # Clean before the checks, dirty after them (n=2), clean from then on.
+    result = asyncio.run(run_one(calls, go, RunParams(wp_id=1, repository="r", by_hand=True,
+                                                      implementer_routes=ROUTES, reviewer_routes=REVIEWERS),
+                                 scope=lambda n: dirty if n == 2 else CLEAN))
+    assert result.outcome == "accepted"
+    findings = next(c[2] for c in calls if isinstance(c, tuple) and c[0] == "prompt" and c[1] == "revise-1")
+    assert "a check changed paths outside Scope" in findings and "outside scope: build/out" in findings
+    names = [c if isinstance(c, str) else c[0] for c in calls]
+    assert names.count("run_checks") == 2
+
+
 def test_changes_requested_then_go(server_available):
     calls = []
     seen = {"n": 0}
@@ -155,7 +216,7 @@ def test_retry_after_a_failed_review_redoes_the_review(server_available):
     review (no new implementer pass) and the run goes on to publish."""
     calls = []
     go = lambda report: {"disposition": "GO", "verdicts": {"EC-1": ["MET", "ok"]}, "problem": None}  # noqa: E731
-    fakes, _ = make_fakes(calls, go)
+    fakes, _, run_checks = make_fakes(calls, go)
     reviews = {"n": 0}
 
     @activity.defn(name="run_agent")
@@ -173,7 +234,9 @@ def test_retry_after_a_failed_review_redoes_the_review(server_available):
                              activity_executor=ThreadPoolExecutor(4))
             pools = [Worker(env.client, task_queue=pool_queue(q), activities=[run_agent])
                      for q in ("agy/a/gemini", "claude/a/standard", "codex/a/default")]
-            async with control, pools[0], pools[1], pools[2]:
+            sandbox = Worker(env.client, task_queue=SANDBOX_QUEUE, activities=[run_checks],
+                             activity_executor=ThreadPoolExecutor(2))
+            async with control, pools[0], pools[1], pools[2], sandbox:
                 handle = await env.client.start_workflow(
                     WorkItemRun.run, RunParams(wp_id=1, repository="r", by_hand=True, implementer_routes=ROUTES,
                                                reviewer_routes=REVIEWERS), id="pac/r/EX-1", task_queue=CONTROL_QUEUE)
@@ -201,7 +264,7 @@ def test_router_remembers_a_cooling_route_across_runs(server_available):
 
     calls = []
     go = lambda report: {"disposition": "GO", "verdicts": {"EC-1": ["MET", "ok"]}, "problem": None}  # noqa: E731
-    fakes, run_agent = make_fakes(calls, go, fake_gate=False)
+    fakes, run_agent, run_checks = make_fakes(calls, go, fake_gate=False)
     fakes += [pac_activities.router_gate, pac_activities.router_report]
 
     async def scenario():
@@ -211,7 +274,9 @@ def test_router_remembers_a_cooling_route_across_runs(server_available):
                              activities=fakes, activity_executor=ThreadPoolExecutor(4))
             pools = [Worker(env.client, task_queue=pool_queue(q), activities=[run_agent])
                      for q in ("agy/a/gemini", "claude/a/standard", "codex/a/default")]
-            async with control, pools[0], pools[1], pools[2]:
+            sandbox = Worker(env.client, task_queue=SANDBOX_QUEUE, activities=[run_checks],
+                             activity_executor=ThreadPoolExecutor(2))
+            async with control, pools[0], pools[1], pools[2], sandbox:
                 from pac.config import load_routes
                 await pac_activities.sync_router_inventory(      # a router with no inventory holds dispatch
                     env.client, load_routes(Path(__file__).parent / "fixtures/routes.yaml"))
