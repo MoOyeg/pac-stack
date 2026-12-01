@@ -63,6 +63,8 @@
     - {path: "{{ stack_root }}/pac/state", owner: "2000", group: "2000", mode: "2750"}
     - {path: "{{ stack_root }}/pac/mirrors", owner: "2000", group: "2000", mode: "0750"}
     - {path: "{{ stack_root }}/pac/agent-home", owner: "2001", group: "2000", mode: "0700"}
+    # Codex refuses to start (and so to log in) when CODEX_HOME does not exist.
+    - {path: "{{ stack_root }}/pac/agent-home/.codex", owner: "2001", group: "2000", mode: "0700"}
     - {path: "{{ stack_root }}/build", owner: root, group: root, mode: "0755"}
     - {path: "{{ stack_etc }}/pac", owner: root, group: root, mode: "0755"}
     - {path: "{{ stack_etc }}/pac/apps", owner: root, group: root, mode: "0755"}
