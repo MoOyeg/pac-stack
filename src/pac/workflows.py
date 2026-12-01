@@ -63,6 +63,7 @@ class AttemptParams:
     timeout: int
     environment: dict[str, str] = field(default_factory=dict)
     cooling: list[str] = field(default_factory=list)  # routes to skip
+    heartbeat_seconds: int = 180   # an agent worker silent this long is lost
 
 
 @dataclass
@@ -276,7 +277,7 @@ class Attempt:
                 task_queue=pool_queue(cand.route),
                 start_to_close_timeout=timedelta(seconds=p.timeout + 300),
                 schedule_to_close_timeout=timedelta(seconds=p.timeout * 3 + 600),
-                heartbeat_timeout=timedelta(minutes=3),
+                heartbeat_timeout=timedelta(seconds=p.heartbeat_seconds),
                 retry_policy=ONCE,
                 summary=f"{p.stage}: {agent}" if self.ui else None,
             )
@@ -296,12 +297,14 @@ class Attempt:
             except ActivityError as exc:
                 detail = str(exc.cause or exc)[:400]
                 # A lost agent worker is not the provider failing: the route's health is left as
-                # it was. The attempt still ends in error, so an operator retries once the
-                # interrupted one has stopped.
+                # it was. And nothing else starts: the interrupted CLI may still be running in the
+                # checkout, so the attempt ends in error and an operator retries once it has stopped.
                 lost = worker_lost(exc)
-                if workflow.patched("failover-on-error") and not (lost and workflow.patched("worker-loss-not-provider")):
+                quiet = lost and workflow.patched("worker-loss-not-provider")
+                if workflow.patched("failover-on-error") and not quiet:
                     await self._report(cand.route, "error", detail)
-                if queue:
+                held = quiet and workflow.patched("worker-loss-waits-for-operator")
+                if queue and not held:
                     continue
                 return AttemptResult(status="error", route=cand.route, account=cand.account, detail=detail,
                                      tried=tried, cooled=cooled)

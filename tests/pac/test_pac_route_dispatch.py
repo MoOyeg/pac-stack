@@ -458,3 +458,22 @@ def test_a_failing_agent_still_reports_a_provider_error(server_available):
         return await h.query("health")
     health = run(body, behaviours={CODEX: broken})
     assert health[CODEX]["last_status"] == "error" and health[CODEX]["cooling_until"]
+
+
+def test_a_lost_agent_worker_waits_for_the_operator_and_cools_nothing(server_available):
+    """Two eligible routes; the first one's agent worker goes silent. The attempt ends in error
+    for an operator retry: the second route never starts (the interrupted CLI may still be
+    running in the checkout), and neither route is cooled or counted as failing."""
+    async def lost():
+        await asyncio.sleep(30)        # no heartbeat
+
+    async def body(env, h, launches):
+        params = dataclasses.replace(attempt_params([CODEX, CLAUDE]), heartbeat_seconds=2)
+        handle = await env.client.start_workflow(Attempt.run, params, id="lost-1", task_queue=CONTROL_QUEUE)
+        result = await handle.result()
+        assert result.status == "error" and result.route == CODEX and result.tried == [CODEX]
+        assert launches == []          # CLAUDE was eligible and never launched
+        return await h.query("health")
+    health = run(body, behaviours={CODEX: lost})
+    for route in (CODEX, CLAUDE):
+        assert route not in health or (not health[route]["cooling_until"] and health[route]["failures"] == 0)
