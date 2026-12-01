@@ -347,6 +347,14 @@ Phase 1 is complete only when all of these hold:
       intervention. Tekton was disabled
       ([results](vm-validation-results-2026-11-30.md#stage-3-follow-up-at-d8c9aaf)).
 
+Since `4b297fd`, a lost agent worker holds the attempt for the operator instead of starting the
+next queued route. A two-route test covers this; it was not rerun on the VM.
+
+Review recommendation (2026-12-01), pending the owner's confirmation: Codex-only if Codex is the
+only CLI in the initial rollout; `container_engine_t` for Codex pools only; the VM as the sole
+Phase 1 validation target, with any separate host's mount and offline checks kept as rollout
+gates for that host.
+
 Acceptance scope, for the owner to state:
 - **Target:** the disposable VM is the only Phase 1 target validated. If it is the sole target,
   the offline and mount criteria above are met. If not, repeat the host script and the offline

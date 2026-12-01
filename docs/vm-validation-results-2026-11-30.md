@@ -129,6 +129,17 @@ sometimes fail with a router-query `RPCError: Timeout expired`: 3 of 25 runs at 
 Final evidence: `results/pac-vm-evidence-stage3-final-20261201T053222Z.tgz`, SHA-256
 `1811f655ac289544c7ba41b2899b38f2d1a215cbe3adc2c9cafce3d8e239991c`, matched on both machines.
 
+`4b297fd`, after this run: a lost agent worker also holds the attempt for the operator. It
+no longer starts the next queued route, because the interrupted CLI may still be running in
+the checkout. Neither route cools. A test covers this with two eligible routes and a real
+2-second heartbeat timeout. It was not rerun on the VM, where Codex is now signed out.
+
+Review recommendation (2026-12-01), pending the owner's confirmation:
+- make Phase 1 Codex-only if Codex is the only CLI in the initial rollout;
+- accept `container_engine_t` for Codex pools only;
+- accept this VM as the sole Phase 1 validation target, and keep any separate deployment
+  host's mount and offline network checks as rollout gates for that host.
+
 For the owner to decide before Stage 3 sign-off:
 - Is Phase 1 acceptance Codex-only, or does it require a Claude run? No Claude route was
   signed in or exercised.
