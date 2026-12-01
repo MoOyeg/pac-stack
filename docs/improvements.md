@@ -9,15 +9,15 @@ This plan began with the repository review dated 2026-11-23.
 
 **Status on 2026-12-01, branch `phase1-check-sandbox`:**
 
-- **VM validation passed for steps 0–6. Stage 3 sign-off is pending.** The rerun at
-  `a47198d` passed the suite, the root Podman mount checks, the injected mount, offline
-  networking and Temporal cleanup. With Codex, Stage 3 covered a whole item through
-  independent review and PR publication, scope enforcement (with a fixture implementer),
-  a check that needs the network, and restart recovery with operator intervention. Tekton
-  was disabled. [VM results](vm-validation-results-2026-11-30.md)
-- **Next, the owner's decisions:** is Phase 1 Codex-only or does it need Claude coverage;
-  accept `container_engine_t` for Codex pools; confirm the VM as the sole Phase 1 target.
-  Then destroy the VM ([cleanup](vm-handoff.md#cleanup-only-after-step-9s-archive-is-verified-off-the-vm)).
+- **Phase 1 is complete for the scope the owner accepted on 2026-12-01.** The scope is
+  Codex-only, with the disposable VM as the sole validation target and `container_engine_t`
+  for Codex pools only. VM validation passed steps 0–6. Stage 3 passed with Codex: a whole
+  item through independent review and PR publication, scope enforcement (with a fixture
+  implementer), a check that needs the network, and restart recovery with operator
+  intervention. Tekton was disabled. [VM results](vm-validation-results-2026-11-30.md)
+- **Rollout gates:** each separate deployment host passes the mount and offline network
+  checks before it takes work. A Claude route needs its own Stage 3 run before it is enabled.
+  Destroy the VM ([cleanup](vm-handoff.md#cleanup-only-after-step-9s-archive-is-verified-off-the-vm)).
 - **Phase 2's runtime evaluation gate** is decided provisionally (owner review,
   2026-11-28): PAC's Podman launcher is the Phase 2 runtime, and OpenShell v0.1.10 is not
   selected on current evidence. The tightened design is in
@@ -342,25 +342,20 @@ Phase 1 is complete only when all of these hold:
       verify without running checks (below), whether or not they were drained.
 - [x] **Temporal cleanup**: the timeout, cancellation, worker-loss and reboot probes
       passed on the disposable VM at `a47198d`, with no containers left behind.
-- [ ] **Full work-item run** (sign-off pending): with Codex on the VM at `d8c9aaf`, 3.2–3.5
-      pass. 3.3 used a VM-only fixture implementer, and 3.5 recovered with operator
-      intervention. Tekton was disabled
-      ([results](vm-validation-results-2026-11-30.md#stage-3-follow-up-at-d8c9aaf)).
+- [x] **Full work-item run**, Codex: 3.2–3.5 passed on the VM at `d8c9aaf`. 3.3 used a VM-only
+      fixture implementer, and 3.5 recovered with operator intervention. Tekton was disabled
+      ([results](vm-validation-results-2026-11-30.md#stage-3-follow-up-at-d8c9aaf)). Since
+      `4b297fd`, a lost agent worker also holds the attempt for the operator instead of
+      starting the next route. A two-route test verifies this; it was not rerun on the VM.
 
-Since `4b297fd`, a lost agent worker holds the attempt for the operator instead of starting the
-next queued route. A two-route test covers this; it was not rerun on the VM.
-
-Review recommendation (2026-12-01), pending the owner's confirmation: Codex-only if Codex is the
-only CLI in the initial rollout; `container_engine_t` for Codex pools only; the VM as the sole
-Phase 1 validation target, with any separate host's mount and offline checks kept as rollout
-gates for that host.
-
-Acceptance scope, for the owner to state:
-- **Target:** the disposable VM is the only Phase 1 target validated. If it is the sole target,
-  the offline and mount criteria above are met. If not, repeat the host script and the offline
-  probe on each deployment host.
-- **CLIs:** only Codex was exercised. Decide whether Phase 1 is Codex-only or needs a Claude run.
-- **SELinux:** Codex pools run as `container_engine_t` (`33de176`). Accept this before rollout.
+Acceptance scope (accepted by the owner, 2026-12-01):
+- **CLIs:** Codex-only, because Codex is the only CLI in the initial rollout. A Claude route
+  needs its own Stage 3 run (3.1–3.5 on a disposable VM) before it is enabled.
+- **Target:** the disposable VM is the sole Phase 1 validation target. For any separate
+  deployment host, `tools/validate-sandbox-host.sh` and the offline network probe are rollout
+  gates for that host.
+- **SELinux:** `container_engine_t` is accepted for Codex pools only (`33de176`). Other pools
+  and the check containers stay `container_t`.
 
 What was built: `src/pac/sandbox.py` (the launcher), a third worker kind
 (`python -m pac.worker sandbox`) on the `pac-sandbox` task queue, the activities
@@ -577,7 +572,8 @@ nothing is migrated.
 
 **Still open for Phase 1** (deployment-dependent):
 
-- Stage 3 sign-off, after the acceptance-scope decisions in the exit checklist above.
+- Nothing in the accepted scope. Per-host mount and offline checks, and a Claude Stage 3 run,
+  are rollout gates (exit checklist above).
 
 ### Phase 1 closeout, part 2, and Phase 2 prerequisites, 2026-11-28
 

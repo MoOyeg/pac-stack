@@ -1,6 +1,7 @@
 # Phase 1 disposable VM results, 2026-11-30
 
-**VM validation passed for steps 0–6. Stage 3 sign-off is pending.** The final suite run
+**VM validation passed for steps 0–6. Stage 3 passed with Codex. The owner signed off
+Phase 1 on 2026-12-01 for a Codex-only scope, with this VM as the sole validation target.** The final suite run
 had two skips (Playwright is not installed, and this host has no `mounts.conf` secrets to
 mask). Stage 3 ran with Tekton disabled, so no pull request was checked by CI.
 
@@ -134,15 +135,8 @@ no longer starts the next queued route, because the interrupted CLI may still be
 the checkout. Neither route cools. A test covers this with two eligible routes and a real
 2-second heartbeat timeout. It was not rerun on the VM, where Codex is now signed out.
 
-Review recommendation (2026-12-01), pending the owner's confirmation:
-- make Phase 1 Codex-only if Codex is the only CLI in the initial rollout;
-- accept `container_engine_t` for Codex pools only;
-- accept this VM as the sole Phase 1 validation target, and keep any separate deployment
-  host's mount and offline network checks as rollout gates for that host.
-
-For the owner to decide before Stage 3 sign-off:
-- Is Phase 1 acceptance Codex-only, or does it require a Claude run? No Claude route was
-  signed in or exercised.
-- Accept `container_engine_t` for Codex pools before rollout. It is less confined than
-  `container_t`, though it keeps MCS separation. Only Codex pools get it.
-- Is this VM the sole Phase 1 target? If it is, no separate deployment-host run is pending.
+Owner sign-off, 2026-12-01. Phase 1 is accepted with this scope:
+- Codex-only, because Codex is the only CLI in the initial rollout;
+- `container_engine_t` for Codex pools only;
+- this VM as the sole Phase 1 validation target. Any separate deployment host keeps the mount
+  and offline network checks as rollout gates for that host.
