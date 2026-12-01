@@ -1,5 +1,9 @@
 # Phase 1 disposable VM results, 2026-11-30
 
+**VM validation passed for steps 0–6. Stage 3 sign-off is pending.** The final suite run
+had two skips (Playwright is not installed, and this host has no `mounts.conf` secrets to
+mask). Stage 3 ran with Tekton disabled, so no pull request was checked by CI.
+
 Revision tested was `49ec761` plus the uncommitted Phase 1 handoff changes, including
 `tools/validate-sandbox-temporal.py`. The operator verified the bundle and patch checksums.
 The VM ran Fedora 45, Podman 6.1.3 and crun 1.29.1 with SELinux enforcing.
@@ -102,9 +106,32 @@ own MCS categories. The host script still passed 46/46, and the checks stayed `c
 Evidence: `results/pac-vm-evidence-stage3-20261201T040916Z.tgz`, SHA-256
 `7c2a3253859dcbff64b2efe4cab96ae9017623173b38271c516442e8d49a957b`, matched on both machines.
 
-Open, or for the owner to decide:
-- 3.3 with a real agent: only an owner ruling, or an agent that ignores its Scope, would exercise it.
-- In 3.5, a lost agent worker needs an operator retry, and it costs the route a cooldown.
-  Decide whether a worker restart should count as a provider failure.
-- Claude routes were not signed in or exercised.
-- The VM is still the only deployment checked. No other deployment host was named.
+## Stage 3 follow-up at `d8c9aaf`
+
+| Step | Result |
+|---|---|
+| 3.3 a change outside Scope (EX-5) | Pass, with a VM-only fixture implementer. A quadlet drop-in put `codex/a` on a derived image whose `codex` wrapper, for EX-5's implementer only, wrote the two in-scope files and also added a line to `README.md`. Every other call went to the real Codex. The wrapper is `results/stage3-3.3-codex-fixture.sh` in the archive. Verify reported "outside scope: README.md" and "checks not run: the change must be within Scope first". The item went back to the implementer twice (revise-1, revise-2), and every verify refused. No review ran, no check container started and no pull request was opened. After three rounds the run blocked for an owner decision. The drop-in and the image were removed afterwards. |
+| 3.5 classification | This is recovery with operator intervention. Since `4dec49a`, a heartbeat timeout (a lost agent worker) leaves the route's health unchanged. The attempt still ends in error and waits for an operator retry, until PAC can establish that the interrupted attempt has stopped. A real CLI failure still cools the route. |
+| 3.6 sign out | Done. `codex logout` printed "Successfully logged out", `codex login status` printed "Not logged in", and `agent-home/.codex/auth.json` is gone. The VM itself is not yet destroyed. |
+
+Found and fixed during the follow-up:
+- `4dec49a` imported Temporal's `TimeoutError`, which shadowed the builtin `TimeoutError` that
+  the attempt's timed waits catch. An attempt waiting for a cooling route failed when its
+  wait expired. EX-5 hit this when `codex/a`'s cooldown ended. It is fixed in `d8c9aaf`. The
+  existing dispatch tests catch it, and I had not run the full file before committing.
+- `33de176` limits `container_engine_t` to Codex pools. On the VM, the Codex pools ran as
+  `container_engine_t` and `claude/a` as `container_t`. The checks are unchanged.
+
+A test flake predates these changes. The first two tests in `test_pac_route_dispatch.py`
+sometimes fail with a router-query `RPCError: Timeout expired`: 3 of 25 runs at both
+`9428575` and `d8c9aaf`.
+
+Final evidence: `results/pac-vm-evidence-stage3-final-20261201T053222Z.tgz`, SHA-256
+`1811f655ac289544c7ba41b2899b38f2d1a215cbe3adc2c9cafce3d8e239991c`, matched on both machines.
+
+For the owner to decide before Stage 3 sign-off:
+- Is Phase 1 acceptance Codex-only, or does it require a Claude run? No Claude route was
+  signed in or exercised.
+- Accept `container_engine_t` for Codex pools before rollout. It is less confined than
+  `container_t`, though it keeps MCS separation. Only Codex pools get it.
+- Is this VM the sole Phase 1 target? If it is, no separate deployment-host run is pending.

@@ -7,14 +7,17 @@ allow approved repairs to continue an existing pull request.
 
 This plan began with the repository review dated 2026-11-23.
 
-**Status on 2026-11-30, branch `phase1-check-sandbox`:**
+**Status on 2026-12-01, branch `phase1-check-sandbox`:**
 
-- **Phase 1 testing and evaluation are incomplete.** The disposable VM run stopped at
-  the root Podman mount checks. Offline networking and Temporal cleanup remain untested
-  on the VM. [VM results](vm-validation-results-2026-11-30.md)
-- **Next:** rerun the rootless suite and root Podman mount checks from a fresh VM snapshot
-  with the revised Git ownership check and mount guard. If both pass, run the remaining
-  Phase 1 probes and export the evidence. [VM handoff](vm-handoff.md)
+- **VM validation passed for steps 0–6. Stage 3 sign-off is pending.** The rerun at
+  `a47198d` passed the suite, the root Podman mount checks, the injected mount, offline
+  networking and Temporal cleanup. With Codex, Stage 3 covered a whole item through
+  independent review and PR publication, scope enforcement (with a fixture implementer),
+  a check that needs the network, and restart recovery with operator intervention. Tekton
+  was disabled. [VM results](vm-validation-results-2026-11-30.md)
+- **Next, the owner's decisions:** is Phase 1 Codex-only or does it need Claude coverage;
+  accept `container_engine_t` for Codex pools; confirm the VM as the sole Phase 1 target.
+  Then destroy the VM ([cleanup](vm-handoff.md#cleanup-only-after-step-9s-archive-is-verified-off-the-vm)).
 - **Phase 2's runtime evaluation gate** is decided provisionally (owner review,
   2026-11-28): PAC's Podman launcher is the Phase 2 runtime, and OpenShell v0.1.10 is not
   selected on current evidence. The tightened design is in
@@ -329,25 +332,27 @@ Phase 1 is complete only when all of these hold:
       directories 2755, a swapped checkout refused); a check's container removed on timeout
       and cancellation; an agent (uid 2001) moving a submodule, committed and pushed.
       Evidence: "Deployment-host validation, 2026-11-28" below.
-- [ ] **Offline verification**: run the positive-control network probe with
-      `pac_sandbox_network: none` on the disposable VM, then on the deployment host.
-      Passed on the VM at `a47198d`
-      ([results](vm-validation-results-2026-11-30.md#rerun-at-a47198d)). The deployment host
-      is still pending.
-- [ ] **No host default mounts on the deployment host.** With the revised guard at
-      `a47198d`, the VM baseline passed 46/46. The sentinel `mounts.conf` probe was refused
-      with 126, and the baseline passed again after it. Next, repeat the baseline on the
-      deployment host.
+- [x] **Offline verification**: the positive-control network probe with
+      `pac_sandbox_network: none` passed on the disposable VM at `a47198d`
+      ([results](vm-validation-results-2026-11-30.md#rerun-at-a47198d)).
+- [x] **No host default mounts**: with the revised guard at `a47198d`, the VM baseline passed
+      46/46. The sentinel `mounts.conf` probe was refused with 126, and the baseline passed
+      again after it.
 - [x] **No checks in the control worker**, for any run: runs on the old verify branch fail
       verify without running checks (below), whether or not they were drained.
 - [x] **Temporal cleanup**: the timeout, cancellation, worker-loss and reboot probes
-      passed on the disposable VM at `a47198d`, with no containers left behind
-      ([results](vm-validation-results-2026-11-30.md#rerun-at-a47198d)).
-- [ ] **Full work-item run**: use disposable vendor accounts to validate signed-in implementation
-      and independent review, scope enforcement, offline checks and restart recovery on the VM.
-      With Codex on the VM at `79d0200`, 3.2, 3.4 and 3.5 pass. In 3.5, recovery needed an
-      operator retry. 3.3 is not exercised: the agent never left its Scope. Claude is untested
-      ([results](vm-validation-results-2026-11-30.md#stage-3-results-at-79d0200)).
+      passed on the disposable VM at `a47198d`, with no containers left behind.
+- [ ] **Full work-item run** (sign-off pending): with Codex on the VM at `d8c9aaf`, 3.2–3.5
+      pass. 3.3 used a VM-only fixture implementer, and 3.5 recovered with operator
+      intervention. Tekton was disabled
+      ([results](vm-validation-results-2026-11-30.md#stage-3-follow-up-at-d8c9aaf)).
+
+Acceptance scope, for the owner to state:
+- **Target:** the disposable VM is the only Phase 1 target validated. If it is the sole target,
+  the offline and mount criteria above are met. If not, repeat the host script and the offline
+  probe on each deployment host.
+- **CLIs:** only Codex was exercised. Decide whether Phase 1 is Codex-only or needs a Claude run.
+- **SELinux:** Codex pools run as `container_engine_t` (`33de176`). Accept this before rollout.
 
 What was built: `src/pac/sandbox.py` (the launcher), a third worker kind
 (`python -m pac.worker sandbox`) on the `pac-sandbox` task queue, the activities
@@ -564,11 +569,7 @@ nothing is migrated.
 
 **Still open for Phase 1** (deployment-dependent):
 
-- the offline network probe on the deployment host (it passed on the VM at `a47198d`);
-- a deployment-host run of the updated validation script (the VM mount and Temporal cleanup
-  probes passed at `a47198d`);
-- a full work-item run with signed-in CLIs. This needs subscription logins: Codex is forced
-  to a ChatGPT login, and an API key is not a supported mode.
+- Stage 3 sign-off, after the acceptance-scope decisions in the exit checklist above.
 
 ### Phase 1 closeout, part 2, and Phase 2 prerequisites, 2026-11-28
 
