@@ -527,6 +527,15 @@ def _ci_reconcile(args: dict, busy: set[int]) -> dict:
         return out
     for app in CONFIG.apps.values():
         if not app.ci_status:
+            # No CI to read, but a record still ends when its pull request is merged or closed:
+            # Intake holds the item while it is open.
+            for rec in store().all(app.name):
+                try:
+                    with store().locked(app.name, rec["pull"]) as cur:
+                        if cur is not None and cur["state"] == "open":
+                            _end_if_closed(store(), cur, _forge(app).pull(cur["pull"]), out)
+                except Exception as exc:
+                    out["errors"].append({"pull": rec["pull"], "error": f"{type(exc).__name__}: {exc}"[:300]})
             continue
         try:
             _adopt(app, out)
@@ -589,6 +598,16 @@ def _incorporated_text(rec: dict) -> str:
             "_pac CI feedback_")
 
 
+def _end_if_closed(st, rec: dict, pr: dict, out: dict) -> bool:
+    """End the record of a merged or closed pull request (the caller holds its lock)."""
+    if not (pr["merged"] or pr["state"] == "closed"):
+        return False
+    rec["state"], rec["ended_at"], rec["apply"] = ("merged" if pr["merged"] else "closed"), ci_feedback.now(), ""
+    st.save(rec)
+    out["ended"].append({"pull": rec["pull"], "state": rec["state"]})
+    return True
+
+
 def _reconcile_one(app: App, pull: int, in_run: bool, busy: set[int], out: dict) -> dict:
     st = store()
     forge = _forge(app)
@@ -599,10 +618,7 @@ def _reconcile_one(app: App, pull: int, in_run: bool, busy: set[int], out: dict)
             return rec["ci"]
         # Refresh first: a deferred change is applied only if it still describes this head.
         pr = forge.pull(pull)
-        if pr["merged"] or pr["state"] == "closed":
-            rec["state"], rec["ended_at"], rec["apply"] = ("merged" if pr["merged"] else "closed"), ci_feedback.now(), ""
-            st.save(rec)
-            out["ended"].append({"pull": pull, "state": rec["state"]})
+        if _end_if_closed(st, rec, pr, out):
             return rec["ci"]
         if pr["head_sha"] and pr["head_sha"] != rec["head_sha"]:
             # Someone pushed: CI's word on the old head, and anything waiting to be applied from

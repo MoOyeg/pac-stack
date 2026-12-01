@@ -492,3 +492,24 @@ def test_records_from_the_first_deploy_get_supersession_and_their_reviewed_commi
         OWN.pop(green)
     recs = {r["pull"]: r for r in st.all()}
     assert recs[76]["superseded_by"] == 96 and recs[96]["accepted_sha"] == green and recs[76]["accepted_sha"] == ""
+
+
+def test_without_ci_a_closed_or_merged_pull_request_releases_its_item(monkeypatch, tmp_path):
+    """An app with no CI status still ends its records, or Intake would hold the item forever."""
+    sha_a, sha_b = "5" * 40, "6" * 40
+    pulls = {2: pull(2, "01a22fa3-48be", sha_a, "2026-12-01T03:28:00Z"),
+             3: pull(3, "01a22fa3-0000", sha_b, "2026-12-01T03:29:00Z")}
+    activities, item, log = setup_world(monkeypatch, tmp_path, pulls, {})
+    activities.CONFIG.apps["example-app"].ci_status = ""
+    st = cf.Store(str(tmp_path))
+    for n, sha in ((2, sha_a), (3, sha_b)):
+        st.register({"repository": "example-app", "work_item": "EX-200", "wp_id": 7, "pull": n,
+                     "url": f"u/{n}", "branch": pulls[n]["head"], "run_id": "r", "head_sha": sha})
+    out = run(activities, {})
+    assert out["ended"] == [] and [r["pull"] for r in st.all()] == [2, 3]   # both still open
+    pulls[2]["state"] = "closed"
+    pulls[3]["merged"] = True
+    out = run(activities, {})
+    assert sorted((e["pull"], e["state"]) for e in out["ended"]) == [(2, "closed"), (3, "merged")]
+    assert st.all() == [] and cf.current_by_item(st.all()) == {}           # Intake holds nothing now
+    assert out["adopted"] == [] and log["comments"] == []                  # nothing else done without CI
