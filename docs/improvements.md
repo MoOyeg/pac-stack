@@ -25,21 +25,27 @@ This plan began with the repository review dated 2026-11-23.
   The first slice (2026-12-02, revision `510fc50` on branch `phase2-attempt-launcher`) added the
   attempt launcher's account-independent part, not yet used by `run_agent`. It also added
   deployment-shaped attempt tests and a controlled, repeatable Squid-versus-`pac.egress`
-  comparison. No VM was available, so stage 1, stages 2.4–2.5 and stage 2.10 have not run. The
-  proxy choice stays open while Squid's DNS address validation is unresolved.
-  [Slice evidence](phase2-evidence-2026-12-02.md)
+  comparison. [Slice evidence](phase2-evidence-2026-12-02.md)
+  On 2026-12-03 a disposable VM ran stage 1, stages 2.4–2.5 and stage 2.10 at `762a22c`
+  ([VM results](vm-validation-results-2026-12-03.md)):
+  - stage 1 passed again;
+  - the attempt launcher passed under root Podman, after a guard fix for Codex attempts;
+  - in the comparison Squid forwarded a split ClientHello (R10);
+  - both candidates' attempt networks reach the host at their gateway address.
+  The proxy choice stays open while Squid's DNS address validation and its R8 are unresolved.
 - **Phases 3–5** remain proposed.
 
-### What blocks what, 2026-12-02
+### What blocks what, 2026-12-03
 
 Each open item has one blocker; none blocks everything.
 
 | Open item | Blocked by | Not blocked by |
 |---|---|---|
 | Phase 1 rollout to a separate deployment host | that host's mount and offline network checks | accounts, authorization |
-| Phase 2: egress proxy choice and attempt network (step 2) | **a disposable VM**: `tools/egress-compare/compare.py` (stages 2.4–2.5) | accounts, authorization |
-| Phase 2: attempt mounts under root Podman (step 1 for attempts) | **a disposable VM**: the attempt tests (stage 2.10) | accounts, authorization |
-| Phase 2: `run_agent` through the attempt launcher (step 3, the switch) | steps 1–2 on the VM, and an attempt's way to its account's login (step 5) | authorization |
+| Phase 2: egress proxy choice (step 2) | **Squid's DNS address validation** (a rebinding test) and Squid's R8 read case by case from its log; compared on the VM 2026-12-03 | accounts, authorization |
+| Phase 2: attempt network (step 2) | **a host-side block** of the attempt networks' traffic to the host's gateway address (R11 failed for both candidates), tested on a VM | accounts, authorization |
+| Phase 2: attempt mounts under root Podman (step 1 for attempts) | done: VM stage 2.10 passed at `762a22c`, 2026-12-03 | — |
+| Phase 2: `run_agent` through the attempt launcher (step 3, the switch) | step 2 (the proxy choice and the host block, on a VM; step 1 passed), and an attempt's way to its account's login (step 5) | authorization |
 | Phase 2: Temporal access control (step 4) | **the authorization decision**, and the switch above (no process that runs agent commands may hold a Temporal credential) | accounts |
 | Phase 2: per-account storage, login, migration, credentials delivered to attempts (step 5) | **the account details** | authorization |
 | Phase 2: login validation per mode (step 6) | the account work, and disposable accounts | — |

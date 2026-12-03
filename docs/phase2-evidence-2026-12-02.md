@@ -9,9 +9,12 @@ writes `git rev-parse HEAD` into `results.json`.
 The runtime is PAC's Podman launcher, provisionally selected for Phase 2.
 [Design and sequence](phase2-runtime-evaluation.md#implementation-sequence)
 
-**No disposable VM was available.** The Phase 1 VM was destroyed on 2026-12-01, and none was
-provisioned for this slice. Stage 1, stages 2.4–2.5 and stage 2.10 have **not run**. Every
-result below is local. None of it is VM or deployment-host validation.
+**Update, 2026-12-03: the VM stages have run.** A disposable Fedora 45 VM with root Podman
+and SELinux enforcing ran stage 1, stages 2.4–2.5 and stage 2.10. That run needed fixes, and
+the VM-tested revision is now **`762a22c`**. The VM results and the fixes are recorded in
+[vm-validation-results-2026-12-03.md](vm-validation-results-2026-12-03.md). The sections below
+were written before the VM run: every result in them is local, and the "Pending" table is
+kept as it was planned.
 
 ## What changed
 
@@ -21,7 +24,7 @@ result below is local. None of it is VM or deployment-host validation.
 | 3, shared mechanism | `Sandbox.container_argv` and `Sandbox.supervise` serve checks and attempts alike. A check's `podman run` arguments are unchanged | tested locally |
 | 3, mount guard | `sandbox_guard.sh`: run as `pac-sandbox-ro`, it refuses to start anything unless the checkout is mounted `ro`. As `pac-sandbox`, the name every check uses, its behaviour is unchanged | tested locally |
 | 3, deployment-shaped tests | `tests/pac/test_pac_attempt_deployed.py`: the deployed `routes.yaml`, root Podman, SELinux enforcing, user 2001:2000, `pac-agents.slice`, the agent image, and run directories owned and moded as deployed | **root-only: skipped here**, VM stage 2.10. Only its template-consistency test ran |
-| 2, egress comparison | `tools/egress-compare/`: Squid and `pac.egress` through the same 32 cases (8 controls, 24 requirement cases, R1–R12) on per-attempt internal networks | **prepared, not run** |
+| 2, egress comparison | `tools/egress-compare/`: Squid and `pac.egress` through the same 32 cases (8 controls, 24 requirement cases, R1–R12) on per-attempt internal networks; 33 since the VM run added R11-direct-gateway | prepared here; **run on the VM 2026-12-03** |
 | 2, egress controls | Positive controls gate every negative case. A case whose control did not pass is INCONCLUSIVE. A probe error never passes, and a TCP reset counts as a route. A name with one forbidden address among good ones is a case of its own | tested locally against `pac.egress` |
 | 2, the report | The proxy decision stays open while Squid's DNS address validation is unresolved (`SQUID_DNS_OPEN`): whether the address Squid's `dst` ACL checks is the one it connects to | tested locally |
 

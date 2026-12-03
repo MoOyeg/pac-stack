@@ -760,8 +760,13 @@ code is a cost to avoid if an existing proxy meets the requirements.
   - keep `pac.egress` only for a requirement Squid fails, and say which;
   - until then, `pac.egress` serves as the executable statement of the requirements, not as
     the chosen proxy.
-- **The comparison is repeatable** (*prepared 2026-12-02, not yet run*):
-  `tools/egress-compare/compare.py` runs both candidates on the VM through the same 32 cases.
+- **The comparison is repeatable** (*prepared 2026-12-02, run on the VM 2026-12-03*):
+  `tools/egress-compare/compare.py` runs both candidates on the VM through the same 33 cases.
+  - **VM result** ([results](vm-validation-results-2026-12-03.md#stages-24-25-the-egress-comparison)):
+    every control passed for both. Squid forwarded a ClientHello split across two TLS
+    records to the real destination (R10). Its R8 (no server name) awaits its log, case by
+    case. Both candidates' attempt networks reach the host at the gateway address (R11), which
+    needs a host-side block whichever proxy is chosen. The decision stays open.
   - **Positive controls.** Eight controls (C1–C8) show that a refusal could have been
     otherwise: the destination's answer to a forwarded handshake is visible, the second
     allowed name is forwarded by itself, the proxy and the internal DNS answer, the host,
@@ -874,8 +879,8 @@ subject to the answer:
 | Step | Content | Depends on |
 |---|---|---|
 | 0 *(done, tested locally)* | For checks: the mount guard (destination, filesystem, source, options, propagation; builtins only; no image entrypoint) and the `/run/secrets` mask. Exposure acknowledgement in `routes.yaml` and the worker log. The non-secret `environment` schema and `CredentialRef`, resolved by Podman. The egress proxy's destination enforcement (`pac.egress`). The Temporal authorization matrix harness | — |
-| 1 | Repeat `validate-sandbox-host.sh` with the revised guard under root Podman and SELinux. Continue to the network probes after the mount checks pass. *Done for checks on the VM (46/46, 2026-12-01). For attempts: the attempt tests under root Podman (VM stage 2.10), pending* | a fresh VM snapshot |
-| 2 | Attempt egress: a per-attempt internal network and proxy (Squid or `pac.egress`, chosen on the VM); allowlists discovered on the VM with dummy credentials, then enforced. *The comparison harness is ready (`tools/egress-compare`); its run and the choice are pending* | step 1 |
+| 1 | Repeat `validate-sandbox-host.sh` with the revised guard under root Podman and SELinux. Continue to the network probes after the mount checks pass. *Done for checks on the VM (46/46, 2026-12-01). For attempts: the attempt tests under root Podman passed (VM stage 2.10, 41/41 at `762a22c`, 2026-12-03), after a guard fix for Codex's `container_engine_t`* | a fresh VM snapshot |
+| 2 | Attempt egress: a per-attempt internal network and proxy (Squid or `pac.egress`, chosen on the VM); allowlists discovered on the VM with dummy credentials, then enforced. *Compared on the VM (2026-12-03): Squid failed R10 (split ClientHello forwarded); the choice stays open on Squid's DNS validation and R8. Both need a host block for the attempt network's gateway (R11), not yet built* | step 1 |
 | 3 | Attempt launcher: attempt spec, expected mounts per role (rw/ro), the guard per attempt, scratch budget, transcript; `run_agent` through it with its interface unchanged; real-Podman tests that a reviewer cannot write and attempts cannot see each other, plus cancel, timeout and budget. *Account-independent part implemented and tested locally (`pac.attempt`), not wired: `run_agent` switches after steps 1–2 pass on the VM and an attempt can reach its account's login (step 5)* | steps 1–2; account mounts wait for step 5 |
 | 4 | Temporal, if approved: B (mTLS), then C (roles, `internal-frontend`), each its own deployment, rejection tests from the matrix harness. Only after step 3, so no process that runs agent commands ever holds a Temporal credential | **the authorization decision**; step 3 |
 | 5 | Accounts: layout, login, copy migration with a dry run, leases, revocation, output gates | **the current layout (asked)** |
