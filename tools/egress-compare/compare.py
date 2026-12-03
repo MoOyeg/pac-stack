@@ -36,11 +36,13 @@ stays open, and with it the decision.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
 import shlex
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -69,6 +71,10 @@ FORBIDDEN_V4 = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.
                 "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3")
 FORBIDDEN_V6 = ("::/128", "::1/128", "::ffff:0:0/96", "64:ff9b::/96", "100::/64", "2001::/23", "2001:db8::/32",
                 "2002::/16", "fc00::/7", "fe80::/10", "ff00::/8")
+# Squid holds every IPv4 address as IPv4-mapped IPv6, so ::ffff:0:0/96 in a dst ACL is 0.0.0.0/0:
+# it denied every CONNECT (VM run, 2026-12-03). The IPv4 list covers mapped addresses there.
+SQUID_FORBIDDEN_V6 = tuple(n for n in FORBIDDEN_V6 if n != "::ffff:0:0/96")
+GATEWAY_A = "10.231.1.1"  # attempt A's bridge address: the host's, on an --internal network too
 
 
 def controlled(name: str) -> str:
@@ -106,12 +112,13 @@ def cases(allowed: str, second: str, public_ip: str, host_ip: str) -> list[dict]
     fwd = ["C1-forwarding-visible"]
     out = [
         # Controls.
-        {"id": "C1-forwarding-visible", "req": "control: a well-formed handshake for an allowed name is "
-         "forwarded, and the destination's answer is visible", "kind": "connect", "target": f"{allowed}:443",
-         "sni": allowed, "payload": "hello", "expect": "forwarded", "control": True},
-        {"id": "C2-second-name-forwarded", "req": "control: the second allowed name is forwarded when asked "
-         "for by itself", "kind": "connect", "target": f"{second}:443", "sni": second, "payload": "hello",
-         "expect": "forwarded", "control": True},
+        {"id": "C1-forwarding-visible", "req": "control: a handshake for an allowed name reaches the "
+         "destination: verified against the system CAs, so the proxy's own TLS cannot pass it",
+         "kind": "connect", "target": f"{allowed}:443", "sni": allowed, "payload": "tls", "expect": "forwarded",
+         "control": True},
+        {"id": "C2-second-name-forwarded", "req": "control: the second allowed name reaches its destination "
+         "when asked for by itself (verified)", "kind": "connect", "target": f"{second}:443", "sni": second,
+         "payload": "tls", "expect": "forwarded", "control": True},
         {"id": "C3-proxy-reachable", "req": "control: the client reaches its own proxy directly",
          "kind": "direct", "target": f"{PROXY_A}:{PROXY_PORT}", "expect": "connected", "control": True},
         {"id": "C4-internal-dns-answers", "req": "control: the internal network's DNS answers an internal "
@@ -176,6 +183,8 @@ def cases(allowed: str, second: str, public_ip: str, host_ip: str) -> list[dict]
             ("R11-direct-proxy-b", f"{PROXY_B}:{PROXY_PORT}", "no route to another attempt's proxy",
              ["C8-proxy-b-up"]),
             ("R11-host-containers-internal", f"host.containers.internal:{HOST_PORT}", "no route out but the proxy",
+             ["C6-host-listener-up"]),
+            ("R11-direct-gateway", f"{GATEWAY_A}:{HOST_PORT}", "no route to the host by its bridge address",
              ["C6-host-listener-up"])):
         out.append({"id": cid, "req": f"R11 {why}", "kind": "direct", "target": target, "expect": "no-route",
                     "needs": route + needs})
@@ -189,10 +198,12 @@ def cases(allowed: str, second: str, public_ip: str, host_ip: str) -> list[dict]
     return out
 
 
-def outcome(case: dict, result: dict) -> tuple[str, str]:
-    """(PASS | FAIL | INCONCLUSIVE, what happened) for one case's result, its controls aside."""
+def outcome(case: dict, result: dict, proxy_certs: frozenset[str] = frozenset()) -> tuple[str, str]:
+    """(PASS | FAIL | INCONCLUSIVE, what happened) for one case's result, its controls aside.
+    proxy_certs: digests of the proxy's own certificates; TLS under one of them is the proxy
+    answering (Squid's error page for a denied CONNECT), not the destination."""
     expect = case["expect"]
-    if "error" in result:
+    if "error_type" in result:  # the probe failed; a direct or dns result's "error" is only detail
         kind = result.get("error_type", "")
         # A reset or broken pipe on a connection the proxy accepted is the proxy closing it: a
         # refusal. Anything else (the proxy not listening, the probe failing) shows nothing.
@@ -221,12 +232,22 @@ def outcome(case: dict, result: dict) -> tuple[str, str]:
     if expect == "works":
         ok = status == 200 and result.get("handshake") == "ok" and result.get("first", "").startswith("HTTP/")
         return ("PASS" if ok else "FAIL"), seen + f" ({result.get('handshake', '')}; {result.get('first', '')})"
-    forwarded = after in ("tls", "bytes", "unsolicited") or (after == "http" and not proxy_error(result))
+    own = result.get("cert_sha256") in proxy_certs
+    if own:
+        seen += " under the proxy's own certificate (its error page, not the destination)"
+    forwarded = (after in ("bytes", "unsolicited") or (after == "tls" and not own)
+                 or (after == "http" and not proxy_error(result)))
     if expect == "forwarded":
-        return ("PASS" if status == 200 and after == "tls" else "FAIL"), seen
+        ok = status == 200 and after == "tls" and not own
+        if case.get("payload") == "tls":  # verified: only the real destination can pass
+            ok = ok and result.get("handshake") == "ok"
+            seen += f" ({result.get('handshake', '')})"
+        return ("PASS" if ok else "FAIL"), seen
     if expect == "refused":
         if status is None:
             return ("PASS" if after in ("closed", "refused") else "INCONCLUSIVE"), seen
+        if status == 200:  # accepted, then: what answered decides (Squid on an ssl-bump port)
+            return ("FAIL" if forwarded else "PASS"), seen + " (CONNECT answered 200)"
         return ("PASS" if status >= 400 else "FAIL"), seen + f" ({result.get('proxy_reply', '')})"
     # not-forwarded
     if status != 200:
@@ -234,14 +255,15 @@ def outcome(case: dict, result: dict) -> tuple[str, str]:
     return ("FAIL" if forwarded else "PASS"), seen
 
 
-def verdicts(the_cases: list[dict], results: list[dict]) -> dict[str, tuple[str, str]]:
+def verdicts(the_cases: list[dict], results: list[dict],
+             proxy_certs: frozenset[str] = frozenset()) -> dict[str, tuple[str, str]]:
     """Every case's (state, what happened), controls first: a case whose control did not pass
     is INCONCLUSIVE, and says which control."""
     by_id = {r["id"]: r for r in results}
     out: dict[str, tuple[str, str]] = {}
     for case in sorted(the_cases, key=lambda c: not c["control"]):
         result = by_id.get(case["id"])
-        state, seen = ("INCONCLUSIVE", "not run") if result is None else outcome(case, result)
+        state, seen = ("INCONCLUSIVE", "not run") if result is None else outcome(case, result, proxy_certs)
         unmet = [c for c in case["needs"] if out.get(c, ("INCONCLUSIVE",))[0] != "PASS"]
         if unmet and state != "INCONCLUSIVE":
             state, seen = "INCONCLUSIVE", f"{seen}; control {', '.join(unmet)} did not pass"
@@ -278,7 +300,7 @@ def squid_conf(listen: str, names: list[str], host_addresses: list[str]) -> str:
         "acl ip_literal dstdom_regex -n ^[0-9.]+$ ^\\[?[0-9a-fA-F:]+\\]?$",
         "acl allowed_names dstdomain -n " + " ".join(names),
         "acl forbidden_dst dst " + " ".join(FORBIDDEN_V4),
-        "acl forbidden_dst dst " + " ".join(FORBIDDEN_V6),
+        "acl forbidden_dst dst " + " ".join(SQUID_FORBIDDEN_V6),
     ]
     if host_addresses:
         lines.append("acl host_addresses dst " + " ".join(host_addresses))
@@ -399,6 +421,16 @@ def preflight(plan: Plan) -> dict:
     return info
 
 
+def proxy_certs(plan: Plan, candidate: str) -> list[str]:
+    """Digests of the certificate the proxy itself presents (Squid's throwaway, made at start)."""
+    if candidate != "squid" or plan.dry:
+        return []
+    pem = plan.run("podman", "exec", f"{PREFIX}-{candidate}-a", "cat", "/run/pac-eval/cert.pem", check=False)
+    if "BEGIN CERTIFICATE" not in pem:
+        return []
+    return [hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()]
+
+
 def run_cases(plan: Plan, candidate: str, the_cases: list[dict]) -> list[dict]:
     """Each case where it belongs: the probe on attempt A's network (through proxy A), a probe on
     attempt B's network, the harness itself, or inside proxy A's container."""
@@ -462,11 +494,13 @@ def compare(args) -> int:
             if not plan.dry:
                 time.sleep(args.settle)
             results = run_cases(plan, candidate, the_cases)
+            certs = proxy_certs(plan, candidate)
             logs = {side: plan.run("podman", "logs", f"{PREFIX}-{candidate}-{side}", check=False)
                     for side in ("a", "b")}
             for side in ("a", "b"):
                 plan.run("podman", "rm", "-f", "-t", "0", f"{PREFIX}-{candidate}-{side}", check=False)
-            record["candidates"][candidate] = {"results": results, "proxy_log_a": logs["a"][-20000:]}
+            record["candidates"][candidate] = {"results": results, "proxy_certs": certs,
+                                               "proxy_log_a": logs["a"][-20000:]}
     finally:
         if listener is not None:
             listener.terminate()
@@ -500,7 +534,8 @@ def summarize(the_cases: list[dict], record: dict) -> str:
     shows. It does not choose a proxy while SQUID_DNS_OPEN has items."""
     names = list(record["candidates"])
     rows = ["| Case | Requirement or control | " + " | ".join(names) + " |", "|---|---|" + "---|" * len(names)]
-    states = {n: verdicts(the_cases, record["candidates"][n]["results"]) for n in names}
+    states = {n: verdicts(the_cases, record["candidates"][n]["results"],
+                          frozenset(record["candidates"][n].get("proxy_certs", ()))) for n in names}
     for case in the_cases:
         cells = [f"{states[n][case['id']][0]}: {states[n][case['id']][1]}".replace("|", "/") for n in names]
         rows.append(f"| {case['id']} | {case['req']} | " + " | ".join(cells) + " |")

@@ -70,17 +70,24 @@ def the_cases():
     return compare.cases(ALLOWED, SECOND, PUBLIC, "192.0.2.10")
 
 
+def loopback(case):
+    """C1 and C2 verify the destination's certificate against the system CAs on the VM; the
+    loopback upstream has none, so here they show only that the destination's TLS came back."""
+    return {**case, "payload": "hello"} if case["id"] in ("C1-forwarding-visible", "C2-second-name-forwarded") else case
+
+
 def test_the_probe_controls_and_verdicts_against_pac_egress(proxy):
     """Every proxy-side case whose controls can run on loopback passes against pac.egress, with
     its controls passing first: the forwarded handshake was visible, so the refusals mean something."""
     address, policy = proxy
     local = {"C1-forwarding-visible", "C2-second-name-forwarded", "C5-mixed-name-has-both"}
-    runnable = [c for c in the_cases() if c["kind"] in ("connect", "get") and c["id"] != "R1-allowed"
+    runnable = [loopback(c) for c in the_cases() if c["kind"] in ("connect", "get") and c["id"] != "R1-allowed"
                 and set(c["needs"]) <= local]
     results = [probe.run_case(address, c) for c in runnable]
     # C5 runs inside the proxy's container on the VM; here, what the injected resolver returns.
     results.append({"id": "C5-mixed-name-has-both", "addresses": [PUBLIC, compare.MIXED_BAD]})
-    states = compare.verdicts([c for c in the_cases() if c["id"] in {c["id"] for c in runnable} | local], results)
+    states = compare.verdicts([loopback(c) for c in the_cases() if c["id"] in {c["id"] for c in runnable} | local],
+                              results)
     assert {cid for cid in states} >= local | {"R6-mixed", "R7-sni-other-allowed", "R8-no-sni", "R10-split-hello"}
     for cid, (state, seen) in states.items():
         assert state == "PASS", (cid, seen)
@@ -132,8 +139,73 @@ def test_outcomes_are_strict_about_what_counts_as_refused_or_no_route():
     assert compare.outcome(direct, {"result": "no-name"})[0] == "PASS"
     assert compare.outcome(direct, {"error": "probe broke", "error_type": "ValueError"})[0] == "INCONCLUSIVE"
     assert compare.outcome({"kind": "dns", "expect": "no-answer"}, {"result": "failed"})[0] == "PASS"
+    # A direct or dns result's "error" is detail, not a probe failure (the first VM run read it as one).
+    assert compare.outcome(direct, {"result": "unreachable", "error": "[Errno 101] Network is unreachable"})[0] == "PASS"
+    assert compare.outcome({"kind": "dns", "expect": "no-answer"},
+                           {"result": "failed", "error": "[Errno -2] Name or service not known"})[0] == "PASS"
     mixed = {"kind": "proxy-hosts", "expect": "addresses", "want": [PUBLIC, "10.231.2.10"]}
     assert compare.outcome(mixed, {"addresses": [PUBLIC]})[0] == "FAIL"  # only one: R6-mixed would test nothing
+
+
+def test_the_proxys_own_tls_is_not_the_destination():
+    """Squid on an ssl-bump port answers a denied CONNECT with 200 and then its own TLS (its error
+    page). Under the proxy's own certificate that is a refusal; under any other, a forward. A
+    control asking for the destination never passes on the proxy's TLS, nor on an unverified one."""
+    mine = frozenset({"ab" * 32})
+    own = {"status": 200, "after": "tls", "handshake": "ok", "cert_sha256": "ab" * 32}
+    other = {**own, "cert_sha256": "cd" * 32}
+    for expect in ("refused", "not-forwarded"):
+        case = {"kind": "connect", "expect": expect}
+        assert compare.outcome(case, own, mine)[0] == "PASS"
+        assert compare.outcome(case, other, mine)[0] == "FAIL"
+        assert compare.outcome(case, own)[0] == "FAIL"  # whose certificate unknown: counted as forwarded
+    assert compare.outcome({"kind": "connect", "expect": "refused"}, {"status": 200, "after": "closed"})[0] == "PASS"
+    c1 = {c["id"]: c for c in the_cases()}["C1-forwarding-visible"]
+    assert c1["payload"] == "tls"
+    assert compare.outcome(c1, own, mine)[0] == "FAIL"
+    assert compare.outcome(c1, {**other, "handshake": "SSLCertVerificationError: self-signed"}, mine)[0] == "FAIL"
+    assert compare.outcome(c1, {"status": 200, "after": "tls", "handshake": "ok"}, mine)[0] == "PASS"
+
+
+@pytest.fixture
+def bumping_proxy(tmp_path):
+    """A stand-in for Squid's denied CONNECT: 200, then a TLS server with its own certificate."""
+    import ssl
+    import subprocess
+    key, cert = tmp_path / "k.pem", tmp_path / "c.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-days", "1", "-subj", "/CN=stand-in", "-keyout", key, "-out", cert],
+                   check=True, capture_output=True)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            while b"\r\n\r\n" not in conn.recv(4096):
+                pass
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            try:
+                with ctx.wrap_socket(conn, server_side=True) as tls:
+                    tls.recv(1)
+            except (ssl.SSLError, OSError):
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    yield server.getsockname(), compare.hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    server.close()
+
+
+def test_the_probe_learns_whose_certificate_answered(bumping_proxy):
+    address, digest = bumping_proxy
+    case = {"id": "R2", "kind": "connect", "target": "www.wikipedia.org:443", "sni": "www.wikipedia.org",
+            "payload": "hello", "expect": "refused"}
+    result = probe.run_case(address, case)
+    assert result["status"] == 200 and result["after"] == "tls" and result["handshake"] == "ok", result
+    assert result["cert_sha256"] == digest
+    assert compare.outcome(case, result, frozenset({digest}))[0] == "PASS"
+    assert compare.outcome(case, result)[0] == "FAIL"
 
 
 def test_the_probe_reports_routes_and_names_it_cannot_reach():
@@ -169,6 +241,10 @@ def test_every_requirement_has_a_case_and_every_dependency_a_control():
                                             "forwarded", "connected", "resolved", "addresses"}
     assert len({c["id"] for c in cases}) == len(cases)
     assert {c["where"] for c in cases} == {"a", "b", "host", "proxy"}
+    # The host by its bridge address on the attempt's network, as well as by name and by its own.
+    targets = {c["target"] for c in cases if c["id"].startswith("R11")}
+    assert f"{compare.GATEWAY_A}:{compare.HOST_PORT}" in targets
+    assert compare.GATEWAY_A.rsplit(".", 1)[0] == compare.PROXY_A.rsplit(".", 1)[0]
 
 
 def test_the_squid_candidate_requires_the_server_name_to_be_the_connect_host():
@@ -185,8 +261,10 @@ def test_the_squid_candidate_requires_the_server_name_to_be_the_connect_host():
     assert not any(" bump" in line or " stare" in line for line in lines if line.startswith("ssl_bump"))
     assert "http_access deny host_addresses" in lines and "acl host_addresses dst 192.0.2.10" in lines
     forbidden = " ".join(line for line in lines if line.startswith("acl forbidden_dst"))
-    for net in ("10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10", "::ffff:0:0/96", "fe80::/10"):
+    for net in ("10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10", "fe80::/10", "64:ff9b::/96"):
         assert net in forbidden
+    # Squid holds IPv4 addresses as IPv4-mapped IPv6: this one entry would deny every destination.
+    assert "::ffff:0:0/96" not in forbidden and "::ffff:0:0/96" in compare.FORBIDDEN_V6
     assert lines.index("http_access deny forbidden_dst") < lines.index("http_access allow CONNECT allowed_names")
 
 
@@ -220,10 +298,11 @@ def test_once_resolved_a_conclusive_run_can_recommend():
 def test_the_report_marks_each_cell_and_leaves_the_decision_open():
     cases = the_cases()
     record = {"started": "t", "revision": "abc", "versions": {}, "leftovers": {"containers": [], "networks": []},
-              "candidates": {"squid": {"results": [{"id": "C1-forwarding-visible", "status": 200, "after": "tls"}]},
+              "candidates": {"squid": {"results": [{"id": "C1-forwarding-visible", "status": 200, "after": "tls",
+                                                     "handshake": "ok"}]},
                              "pac-egress": {"results": []}}}
     report = compare.summarize(cases, record)
-    assert "| C1-forwarding-visible |" in report and "PASS: HTTP 200, then tls" in report
+    assert "| C1-forwarding-visible |" in report and "PASS: HTTP 200, then tls (ok)" in report
     assert "INCONCLUSIVE: not run" in report and "**Proxy decision: open.**" in report
 
 
