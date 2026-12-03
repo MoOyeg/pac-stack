@@ -8,7 +8,7 @@ The real-container tests run only as root on a deployed host (the disposable VM)
       .venv/bin/python -m pytest -rA tests/pac/test_pac_attempt_deployed.py
 
 and are skipped elsewhere, saying why. They use the deployed image with a stand-in CLI (bash,
-printing Claude's JSON result): no login, no network, no vendor CLI runs. What they add to
+printing the CLI's final reply as it would): no login, no network, no vendor CLI runs. What they add to
 test_pac_attempt_integration.py (rootless, --userns=keep-id, no --user): the attempt's mount
 table under root Podman passes the guard for a read-write and a read-only checkout; the attempt
 runs as 2001:2000 in the agents' slice (seen from the host) with an empty /run/secrets; Codex attempts run as
@@ -38,7 +38,10 @@ from pac import attempt, config, sandbox
 
 ROUTES = Path(os.environ.get("PAC_DEPLOYED_ROUTES", "/etc/pac-stack/pac/routes.yaml"))
 CONTROL_UID, AGENT_UID, AGENT_GID = 2000, 2001, 2000  # ansible/roles/pac: runs owner, the agent user
-CLAUDE_OK = """printf '%s\\n' '{"result": "done", "is_error": false}' >&3"""
+# Each CLI's final reply as pac.agent.outcome reads it: Claude's JSON result, Codex's JSONL.
+CLI_OK = {"claude": """printf '%s\\n' '{"result": "done", "is_error": false}' >&3""",
+          "codex": """printf '%s\\n' '{"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}' \
+                      '{"type": "turn.completed"}' >&3"""}
 # The deployer's sandbox section, rendered with ansible/roles/common/defaults (pac_network none).
 RENDERED_SANDBOX = {"image": "localhost/pac-stack/pac-agent:latest", "runs_host_dir": "/var/lib/pac-stack/pac/runs",
                     "network": "none", "user": "2001:2000", "memory": "4G", "pids": 1024, "tmp_size": "2G",
@@ -102,6 +105,15 @@ def test_the_launcher_takes_the_deployers_settings(tmp_path):
     assert args[args.index("localhost/pac-stack/pac-agent:latest") + 3] == sandbox.GUARD_READ_ONLY
 
 
+@pytest.mark.parametrize("cli", sorted(CLI_OK))
+def test_the_stand_in_cli_succeeds_as_pac_agent_reads_it(cli):
+    """Without a container: each stand-in's output is a clean reply to pac.agent.outcome (the
+    first VM run printed Claude's JSON for Codex attempts too, and read them as errors)."""
+    from pac import agent
+    out = _run("bash", "-c", f"exec 3>&1 1>&2\n{CLI_OK[cli]}").stdout
+    assert agent.outcome(cli, ["stand-in"], out, "", 0, 1.0).status == "ok", out
+
+
 @pytest.fixture
 def runs(tmp_path):
     """Run directories as deployed: the runs directory and the run's directory the control
@@ -128,14 +140,14 @@ def run_attempt(runs, role, cli, script, log, launcher=None):
     spec = attempt.AttemptSpec(run_id="run1", stage=role, role=role, cli=cli, model="m",
                                workdir=str(runs / "run1" / "repo"), prompt="p", max_turns=1, timeout=120)
     result = launcher.run(spec, log_path=str(log), command=[
-        "bash", "-c", f"exec 3>&1 1>&2\n{script}\n{CLAUDE_OK}"])
+        "bash", "-c", f"exec 3>&1 1>&2\n{script}\n{CLI_OK[cli]}"])
     assert _run("podman", "container", "exists", launcher.container_name(spec)).returncode == 1
     return result, log.read_text().split("--- stdout ---", 1)[1]
 
 
 PROBE = """
 echo "id=$(id -u):$(id -g)"
-echo "label=$(cat /proc/self/attr/current)"
+echo "label=$(tr -d '\\0' < /proc/self/attr/current)"
 echo "secrets=$(ls -A /run/secrets | wc -l)"
 echo "runs=$(ls -A .. 2>&1 | tr '\\n' ' ')"
 echo scratch > "$TMPDIR/s" && echo scratch=ok
