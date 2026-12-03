@@ -22,10 +22,12 @@ This plan began with the repository review dated 2026-11-23.
 - **Phase 2** runs on PAC's Podman launcher, the provisional runtime (owner review,
   2026-11-28; OpenShell v0.1.10 not selected on current evidence). The design and the
   implementation sequence are in [phase2-runtime-evaluation.md](phase2-runtime-evaluation.md).
-  The first slice (2026-12-02) added the attempt launcher's account-independent part, not yet
-  used by `run_agent`, and a repeatable Squid-versus-`pac.egress` comparison for VM stages
-  2.4–2.5. The egress comparison has not run: no VM was available. The proxy choice is
-  still open. [Slice evidence](phase2-evidence-2026-12-02.md)
+  The first slice (2026-12-02, revision `510fc50` on branch `phase2-attempt-launcher`) added the
+  attempt launcher's account-independent part, not yet used by `run_agent`. It also added
+  deployment-shaped attempt tests and a controlled, repeatable Squid-versus-`pac.egress`
+  comparison. No VM was available, so stage 1, stages 2.4–2.5 and stage 2.10 have not run. The
+  proxy choice stays open while Squid's DNS address validation is unresolved.
+  [Slice evidence](phase2-evidence-2026-12-02.md)
 - **Phases 3–5** remain proposed.
 
 ### What blocks what, 2026-12-02
