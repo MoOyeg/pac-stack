@@ -761,13 +761,21 @@ code is a cost to avoid if an existing proxy meets the requirements.
   - until then, `pac.egress` serves as the executable statement of the requirements, not as
     the chosen proxy.
 - **The comparison is repeatable** (*prepared 2026-12-02, run on the VM 2026-12-03*):
-  `tools/egress-compare/compare.py` runs both candidates on the VM through the same 33 cases.
-  - **VM result** ([results](vm-validation-results-2026-12-03.md#stages-24-25-the-egress-comparison)):
-    every control passed for both. Squid forwarded a ClientHello split across two TLS
-    records to the real destination (R10). Its R8 (no server name) awaits its log, case by
-    case. Both candidates' attempt networks reach the host at the gateway address (R11), which
-    needs a host-side block whichever proxy is chosen. The decision stays open.
-  - **Positive controls.** Eight controls (C1–C8) show that a refusal could have been
+  `tools/egress-compare/compare.py` runs both candidates on the VM through the same 41 cases.
+  - **VM result** (run G, `8cf6b50`, with the host block;
+    [results](vm-validation-results-2026-12-03.md#follow-up-2026-12-03-the-host-block-rebinding-r8-runs-e-f-g)):
+    every control passed for both. `pac.egress` met all 29 requirement cases. Squid met 28
+    of them, rebinding included. It fails R8: it forwards a ClientHello without a server name,
+    because `ssl::server_name --client-requested` falls back to the CONNECT host. Without the
+    host block, both candidates' attempt networks reach the host (R11: the gateway,
+    `host.containers.internal`, and the bridge's IPv6 link-local address). With
+    `pac.hostblock`, none of them does.
+    **No proxy is chosen yet**: the decision is the owner's, on this evidence.
+  - **Upstream evidence.** The proxies' only resolver is a DNS fixture that rebinds controlled
+    names to a trap address. A capture in the proxy's namespace records what each case sent
+    upstream. Squid's log lines are matched to cases by the client's port. A refusal case that
+    sent bytes upstream fails, whatever the client saw.
+  - **Positive controls.** Twelve controls (C1–C12) show that a refusal could have been
     otherwise: the destination's answer to a forwarded handshake is visible, the second
     allowed name is forwarded by itself, the proxy and the internal DNS answer, the host,
     peer and proxy-B listeners are up, and the proxy's resolver returns both addresses of the
@@ -778,10 +786,10 @@ code is a cost to avoid if an existing proxy meets the requirements.
   - **Squid's configuration** requires the server name to equal the CONNECT host: each
     allowed name has its own splice rule, pairing `dstdomain` with
     `ssl::server_name --client-requested`. It is a candidate until the VM run shows it holds.
-  - **The decision stays open** while Squid's DNS address validation is unresolved. The open
-    question is whether the address its `dst` ACL checks is always the one it connects to
-    (`SQUID_DNS_OPEN` in the harness). No black-box run with static DNS answers settles it, so
-    `results.md` reports what each candidate did and does not choose.
+  - **Squid's DNS address validation** is tested by R13: the fixture gives the approved
+    address and then the trap's (TTL 1), and the ClientHello comes 0, 3 or 10 s after the 200.
+    Squid resolved once per request and connected to the address its `dst` ACL checked. Until
+    Squid's R13 cases are conclusive, the report keeps the decision open (`SQUID_DNS_OPEN`).
 
   The harness's probe, controls and verdicts are tested against `pac.egress` on loopback
   (`tests/tools/test_egress_compare.py`).
@@ -880,7 +888,7 @@ subject to the answer:
 |---|---|---|
 | 0 *(done, tested locally)* | For checks: the mount guard (destination, filesystem, source, options, propagation; builtins only; no image entrypoint) and the `/run/secrets` mask. Exposure acknowledgement in `routes.yaml` and the worker log. The non-secret `environment` schema and `CredentialRef`, resolved by Podman. The egress proxy's destination enforcement (`pac.egress`). The Temporal authorization matrix harness | — |
 | 1 | Repeat `validate-sandbox-host.sh` with the revised guard under root Podman and SELinux. Continue to the network probes after the mount checks pass. *Done for checks on the VM (46/46, 2026-12-01). For attempts: the attempt tests under root Podman passed (VM stage 2.10, 41/41 at `762a22c`, 2026-12-03), after a guard fix for Codex's `container_engine_t`* | a fresh VM snapshot |
-| 2 | Attempt egress: a per-attempt internal network and proxy (Squid or `pac.egress`, chosen on the VM); allowlists discovered on the VM with dummy credentials, then enforced. *Compared on the VM (2026-12-03): Squid failed R10 (split ClientHello forwarded); the choice stays open on Squid's DNS validation and R8. Both need a host block for the attempt network's gateway (R11), not yet built* | step 1 |
+| 2 | Attempt egress: a per-attempt internal network and proxy (Squid or `pac.egress`, chosen on the VM); allowlists discovered on the VM with dummy credentials, then enforced. *Compared on the VM (2026-12-03, run G): pac.egress met every case; Squid failed only R8 (a ClientHello without SNI is forwarded). Both pass rebinding (R13). The host block (`pac.hostblock`) closes the R11 routes to the host for both; it is VM-tested in the harness, not deployed. The proxy choice is the owner's* | step 1 |
 | 3 | Attempt launcher: attempt spec, expected mounts per role (rw/ro), the guard per attempt, scratch budget, transcript; `run_agent` through it with its interface unchanged; real-Podman tests that a reviewer cannot write and attempts cannot see each other, plus cancel, timeout and budget. *Account-independent part implemented and tested locally (`pac.attempt`), not wired: `run_agent` switches after steps 1–2 pass on the VM and an attempt can reach its account's login (step 5)* | steps 1–2; account mounts wait for step 5 |
 | 4 | Temporal, if approved: B (mTLS), then C (roles, `internal-frontend`), each its own deployment, rejection tests from the matrix harness. Only after step 3, so no process that runs agent commands ever holds a Temporal credential | **the authorization decision**; step 3 |
 | 5 | Accounts: layout, login, copy migration with a dry run, leases, revocation, output gates | **the current layout (asked)** |

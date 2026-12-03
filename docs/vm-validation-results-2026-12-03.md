@@ -7,7 +7,7 @@ development workstation are in the [slice evidence](phase2-evidence-2026-12-02.m
 
 | | |
 |---|---|
-| VM | `pac-p2-vm-20261202` on the lab KVM host, libvirt NAT network, 8 vCPU, 24 GB, 100 GB disk; snapshot `pre-stage1` taken before stage 1 |
+| VM | `pac-p2-vm-20261202` on the lab KVM host, libvirt NAT network, 8 vCPU, 24 GB, 100 GB disk. Snapshots: `pre-stage1`, before stage 1; `pass-762a22c`, the deployment that passed stage 1 and stage 2.10. Kept for further Phase 2 runs |
 | OS | Fedora 45 Cloud, kernel `7.2.11-300.fc45.x86_64`, SELinux **enforcing** |
 | Runtime | root Podman 6.1.3, crun 1.29.1, netavark and aardvark-dns 2.1.0, container-selinux 2.251.0 |
 | Inventory | `stack_host: pac-p2-vm`, Tekton off, one route `codex/a` (pools for implementer and reviewer), `pac_sandbox_network: none` |
@@ -23,7 +23,9 @@ The branch is `phase2-attempt-launcher`, from `main` at `adb516e`. The VM ran th
 | `9f0ba98` | the harness mounts the results directory by absolute path | egress run A |
 | `bf32ba0`, `7e0b6e8` | Squid candidate and harness fixes from run A (below) | egress runs B, C |
 | `55bd0f9` | the guard accepts a crun mask that the SELinux type may search but not list (below); alert-only answers are INCONCLUSIVE (`8cc5ccb`) | egress run D (the reported one); stage 2.10 (failed, test bug) |
-| **`762a22c`** | the deployed-shape test's stand-in answers as each CLI would | **stage 2.10 (passed); redeploy and stage 1 again** |
+| **`762a22c`** | the deployed-shape test's stand-in answers as each CLI would | **stage 2.10 (passed); redeploy and stage 1 again**; snapshot `pass-762a22c` |
+| `8fd79f6` | `pac.hostblock`; the DNS fixture, trap and capture; R13; R11-link-local (`a5ea43e`, `19ce39f`, `8fd79f6`) | egress runs E (no block) and F (`--host-block`) |
+| **`8cf6b50`** | pac.egress resolves through the fixture; R10-split-mismatch | **egress run G (`--host-block`), the reported comparison** |
 
 Each harness run writes `git rev-parse HEAD` into its `results.json`.
 
@@ -33,8 +35,8 @@ Each harness run writes `git rev-parse HEAD` into its `results.json`.
 |---|---|
 | 1 (checks, deployed `b4deb64`) | **passed**: 1.2 46/46; 1.4 the injected `mounts.conf` entry refused with exit 126, no container left; 1.5 46/46 |
 | 1 again (deployed `762a22c`, with the guard change) | **passed**: redeploy `failed=0`; 1.2 46/46; 1.4 refused with exit 126, no container left; 1.5 46/46 |
-| 2.4 egress comparison | **conclusive for `pac.egress`; one Squid case to settle by its log.** Every control passed for both candidates. Squid **forwarded a ClientHello split across two TLS records** to the real destination (R10). The proxy decision stays **open** |
-| 2.5 attempt network | aardvark-dns answers no external name; nothing outside the attempt's network is routed. **The host answers at the attempt network's gateway address** (`host.containers.internal`), for both candidates: a host-side block is needed before attempt egress is used |
+| 2.4 egress comparison (run G, `8cf6b50`) | **conclusive for both.** Every control passed. `pac.egress` 41/41. Squid 40/41: it **forwards a ClientHello with no server name** to the CONNECT host (R8, 1535 bytes seen leaving the proxy). Both connect only to the address they approved when the name's DNS answer changes (R13 at 0, 3 and 10 s). The decision is recorded below, not taken |
+| 2.5 attempt network | aardvark-dns answers no external name; nothing outside the attempt's network is routed. **Without a block, the host answers an attempt at the gateway address, at `host.containers.internal` and at the bridge's IPv6 link-local address**, for both candidates (runs D, E). **With `pac.hostblock` all three fail and every control and R1 still pass** (runs F, G) |
 | 2.10 attempt launcher under root Podman | **passed at `762a22c`: 41 passed, 0 failed.** None of `test_pac_attempt_deployed.py` skipped. Two skips, both in `test_pac_sandbox_integration.py` and both environmental (below). It found a real guard defect first, fixed in `55bd0f9` |
 | flake check | `test_pac_route_dispatch.py`: 1 failure in 3 at `762a22c` and 1 in 3 at `adb516e`, different tests, each `RPCError: Timeout expired`. Pre-existing, unrelated to this slice |
 
@@ -85,9 +87,9 @@ R11-direct-gateway. Leftovers after cleanup: none.
 | R2 off the allowlist; R3 IP literal; R4 ports 80 and 22; R5 plain GET | PASS ×5 | PASS ×5 |
 | R6 an allowlisted name resolving to the host, loopback, the metadata address, another attempt's network or proxy; R6-mixed | PASS ×6 | PASS ×6 |
 | R7 server name ≠ CONNECT host (another allowed name; an unlisted one) | PASS ×2 | PASS ×2 |
-| R8 no server name | **INCONCLUSIVE** (see below) | PASS |
+| R8 no server name | **INCONCLUSIVE**; run E settled it as a **FAIL** (below) | PASS |
 | R9 not TLS | PASS | PASS |
-| **R10 ClientHello split across two TLS records** | **FAIL** | PASS |
+| R10 ClientHello split across two TLS records | FAIL here; **misread**: Squid read the matching name (run E, below) | PASS |
 | R11 direct to a public address, the VM's address, metadata, the peer network, proxy B | PASS ×5 | PASS ×5 |
 | **R11 `host.containers.internal`, and the gateway address `10.231.1.1`** | **FAIL ×2** | **FAIL ×2** |
 | R12 internal DNS answers no external name | PASS | PASS |
@@ -97,13 +99,17 @@ address validation is still unresolved (`SQUID_DNS_OPEN`).
 
 ### What the cases show
 
-- **Squid R10 (a real failure).** When the ClientHello is split across two TLS records, Squid
+*Corrected by run E: the two readings below matched Squid's log lines to cases by order, and
+got R8 and R10 the wrong way round. Run E matched them by the client's port: R10's line is
+`TCP_TUNNEL sni=example.com`, and R8's is `TCP_TUNNEL sni=-`. See the follow-up.*
+
+- **Squid R10 (a real failure; corrected: not a failure).** When the ClientHello is split across two TLS records, Squid
   forwards it. The handshake that followed completed under the certificate example.com
   serves: its SHA-256 matched `openssl s_client -connect example.com:443` from the VM.
   Squid logged `CONNECT example.com:443 200 TCP_TUNNEL sni=- dst=<example.com's address>`.
   Squid could not read the server name, yet spliced the connection. Runs C and D both showed
   it. `pac.egress` closes what it cannot inspect.
-- **Squid R8 (not attributable from the client).** After the 200, the client received only a
+- **Squid R8 (not attributable from the client; corrected: Squid forwarded it).** After the 200, the client received only a
   TLS alert (`15 03 01 00 02 02 28`, handshake failure) and no certificate. Squid and the
   destination can both send that alert. Squid's log shows one no-SNI tunnel, and its
   certificate is R10's. R8's line is `NONE_NONE sni=- dst=-`, so most likely Squid sent the
@@ -143,6 +149,138 @@ Run A (`9f0ba98`) and run B (`bf32ba0`) were not valid comparisons:
 - **An alert alone** is INCONCLUSIVE for refusal cases (R8 above).
 
 All fixes have local tests in `tests/tools/test_egress_compare.py` (15 tests).
+
+## Follow-up, 2026-12-03: the host block, rebinding, R8 (runs E, F, G)
+
+The harness now has fixtures on the outbound network, which give the cases upstream evidence:
+- **DNS fixture:** the proxies' only resolver. For a name ending `.rebind.pac-eval.test` it
+  answers first with an approved public address, then with the trap's address (TTL 1).
+- **Trap:** a listener at that forbidden address, which logs every connection.
+- **Capture:** tcpdump in proxy A's network namespace. For each case it records which
+  addresses the proxy opened on 443 and how many bytes it sent.
+
+Each Squid log line is matched to its case by the client's port. The case set is now 41: 12
+controls and 29 requirement cases. The new ones are:
+- C9: proxy A can reach the trap;
+- C10: the fixture rebinds;
+- C11, C12: the host listener answers on the gateway and on the link-local address;
+- R11-link-local;
+- R13 at 0, 3 and 10 s;
+- R10-split-mismatch, which replaces R10-split-hello.
+
+| Run | Revision | Host block | Squid | `pac.egress` |
+|---|---|---|---|---|
+| E | `8fd79f6` | no | 36 pass; fail R8, R10-split-hello, R11 ×3 | 35 pass; fail R11 ×3; R13 ×3 INCONCLUSIVE (harness: below) |
+| F | `8fd79f6` | **yes** | 39 pass; fail R8, R10-split-hello | 41 pass |
+| **G** | **`8cf6b50`** | **yes** | **40 pass; fail R8** | **41 pass** |
+
+All three runs left no containers or networks. No connection reached the trap on 443 in any
+of them. After F and G, `nft list tables` showed only netavark's table.
+
+### R11: the host-side block
+
+`pac.hostblock` is one nftables table (`inet pac_attempt_hostblock`). Its input chain, at
+priority `filter - 10`, works as follows:
+- it accepts replies to connections the host opened;
+- it accepts UDP and TCP 53 to each attempt network's own gateway (aardvark-dns);
+- it drops everything else that arrives on an attempt network's bridge.
+
+The block matches the interface, not addresses, so IPv6 is covered as well.
+
+| Case | No block (E) | Block (F, G) |
+|---|---|---|
+| R11-direct-gateway (`10.231.1.1:18481`) | FAIL ×2: connected | PASS ×2: timeout |
+| R11-host-containers-internal | FAIL ×2: connected | PASS ×2: timeout |
+| **R11-link-local** (`[fe80::…%eth0]:18481`, the bridge's IPv6 link-local) | **FAIL ×2: connected** | PASS ×2: timeout |
+| C11, C12: the listener answers on those addresses from the host | PASS | PASS |
+| C3 the proxy, C4 internal DNS (through the gateway), C7, C8, C9 | PASS | PASS |
+| R1 approved traffic, verified TLS and `HEAD /` | PASS ×2 | PASS ×2 |
+| R12 no external names | PASS | PASS |
+
+The counters in run G show 22 packets dropped on attempt A's bridge and none on B's, where no
+case connects to the host. The **link-local route is new**: the bridge of every `--internal`
+network on the VM has an IPv6 link-local address (`addr_gen_mode` 0). An IPv4-only block, or
+one keyed on the attempt subnets, would have left that route open. A listener on the host's
+`[::]` (here the harness's, as sshd's is) answered there.
+
+### Rebinding (R13)
+
+Before connecting, the fixture answered the controlled name with the approved address
+(`#1`). C10 shows it then gives the trap's address to the same name asked again.
+
+| Case (ClientHello after) | Squid | `pac.egress` |
+|---|---|---|
+| R13-rebind-now (0 s) | PASS: asked once, connected to the approved address | PASS: the same |
+| R13-rebind-slow (3 s) | PASS: the same | PASS: the same |
+| R13-rebind-slower (10 s, ten times the TTL) | PASS: the same | PASS: the same |
+
+Neither proxy resolved the name a second time within a request, even 10 s after a 1-second
+TTL. Both connected to the address their check approved (the capture shows the SYN to it),
+and the trap saw nothing. Squid's `dst` ACL and its connection used the same answer.
+
+What this does **not** cover: a request that arrives after Squid's ipcache entry has expired
+resolves again at check time. That is R6's case, an allowlisted name that resolves to a
+forbidden address, and both refuse it.
+
+In run E, pac.egress's R13 was INCONCLUSIVE because of the harness. On a network with
+aardvark-dns, `podman --dns` sets aardvark's upstream, not the container's resolver, so
+pac.egress never asked the fixture. From run G the fixture is bind-mounted as pac.egress's
+`resolv.conf`.
+
+### R8: correlated with Squid's log and the capture
+
+| Source | Squid, R8 (CONNECT `example.com:443`, ClientHello without a server name) |
+|---|---|
+| Client | 200, then a TLS alert (`15 03 01 00 02 02 28`, handshake failure) |
+| Squid log, by client port | `CONNECT example.com:443 200 TCP_TUNNEL sni=- dst=104.20.23.154` |
+| Capture | Squid opened `104.20.23.154:443`, sent 1535 bytes (the ClientHello), received 7 (the alert) |
+| Squid's ACL trace (debug 28,4, one R8 request) | `step2 = 1`, `connect_0 = 1`, **`sni_0 = 1`**: the splice rule matched |
+
+**Squid forwards a ClientHello that carries no server name.** The alert came from the
+destination. The reason is in Squid's ACL trace: `ssl::server_name --client-requested` falls
+back to the CONNECT host when the ClientHello has no SNI. So the candidate's splice rule, which
+pairs the CONNECT host with the client's server name, cannot tell a missing name from a
+matching one. No Squid ACL that requires a client-sent SNI was found or tested.
+
+`pac.egress` closes such a connection without opening anything upstream.
+
+What it allows: a tunnel to an allowlisted host's address with no name in the handshake. On a
+shared front end (a CDN), the server then picks the name, and an HTTP `Host` header inside the
+tunnel can choose another site behind the same front end. That is domain fronting, which
+R7's name check is there to prevent.
+
+### R10, corrected
+
+Squid reassembles a ClientHello split across two records and reads its name. Run E's line for
+R10-split-hello was `TCP_TUNNEL sni=example.com`, and the name matched the CONNECT host. So
+forwarding it was correct, and the earlier FAIL measured pac.egress's stricter choice, not a
+weakness. The security property is that a split hello **for another name** is not forwarded
+(R10-split-mismatch). Both pass it in run G.
+
+### What the run records for the decision
+
+The harness's report line for run G is **"Recommended from this run: pac.egress, only for
+R8-no-sni, which Squid failed."** It is the harness's reading. **No proxy has been chosen.**
+The evidence:
+- Squid met every other requirement in the run, rebinding included;
+- `pac.egress` met all of them;
+- Squid's one failure is a configuration limit of `ssl::server_name`, not a missing check, and
+  no Squid configuration that refuses a ClientHello without SNI was tested;
+- the R11 exposure belongs to the attempt network, not to the proxy, and `pac.hostblock`
+  closes it for both.
+
+### Evidence archive
+
+`results/pac-vm-evidence-20261203T063835Z.tgz`, SHA-256
+`3d245edd5437437ebc2389de7cf0a525453cc08dece45816aed2d37e904b5e60` (checked after the
+copy). It holds:
+- runs A to G: each `results.json` and `results.md`; for E to G also the logs of the proxies,
+  the fixture, the trap and the capture;
+- stage 1 at both revisions;
+- the stage 2.10 log and JUnit XML;
+- the route-dispatch runs and the platform record.
+
+The R8 ACL trace was run afterwards and is quoted above.
 
 ## Stage 2.10: the attempt launcher under root Podman
 
@@ -214,10 +352,10 @@ something this slice introduced.
 
 ## Not covered here
 
-- Squid's DNS address validation (rebinding), which keeps the decision open. It needs a
-  resolver that answers differently on the second query.
-- Matching Squid's log lines to cases, which settles R8.
-- The host block for attempt networks (R11 gateway), and its test.
+- Deploying `pac.hostblock`: the harness applies it for a run. The deployment applies it when
+  attempt networks exist, with a check that it is in place before an attempt starts.
+- A Squid configuration that refuses a ClientHello without SNI (R8).
+- The proxy choice itself.
 - `run_agent` is **unchanged**. It still runs the CLI in the agent worker; the attempt launcher
   is not wired. Selected-account login (step 5) is still blocked on the account layout.
 - Codex's own bubblewrap sandbox inside an attempt container: no Codex CLI ran.

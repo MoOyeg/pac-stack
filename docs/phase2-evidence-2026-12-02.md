@@ -11,7 +11,8 @@ The runtime is PAC's Podman launcher, provisionally selected for Phase 2.
 
 **Update, 2026-12-03: the VM stages have run.** A disposable Fedora 45 VM with root Podman
 and SELinux enforcing ran stage 1, stages 2.4–2.5 and stage 2.10. That run needed fixes, and
-the VM-tested revision is now **`762a22c`**. The VM results and the fixes are recorded in
+the VM-tested revision is now **`762a22c`**. Later follow-up runs, recorded in the same
+results, tested the host block, rebinding and R8 at `8cf6b50`. The VM results and the fixes are recorded in
 [vm-validation-results-2026-12-03.md](vm-validation-results-2026-12-03.md). The sections below
 were written before the VM run: every result in them is local, and the "Pending" table is
 kept as it was planned.
