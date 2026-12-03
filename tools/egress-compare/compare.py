@@ -90,6 +90,7 @@ FORBIDDEN_V6 = ("::/128", "::1/128", "::ffff:0:0/96", "64:ff9b::/96", "100::/64"
 SQUID_FORBIDDEN_V6 = tuple(n for n in FORBIDDEN_V6 if n != "::ffff:0:0/96")
 GATEWAY_A, GATEWAY_B = "10.231.1.1", "10.231.2.1"  # the bridges' addresses: the host's, on --internal too
 SUBNET_OUT, OUT_GATEWAY = "10.231.250.0/24", "10.231.250.1"
+ANCHOR = "10.231.1.250"  # keeps attempt A's bridge up from the start; clear of the proxy's address
 FIXTURE, TRAP = "10.231.250.53", "10.231.250.66"  # the DNS fixture; the trap (a forbidden address)
 TRAP_PORT, TRAP_CONTROL_PORT = 443, 4443
 REBIND_SUFFIX = ".rebind.pac-eval.test"
@@ -682,7 +683,7 @@ def compare(args) -> int:
             plan.run("podman", "network", "create", "--label", "pac-eval=1", "--internal", "-o", "isolate=strict",
                      "--subnet", subnet, net)
         # Something on each attempt network from the start, so its bridge exists to inspect and block.
-        podman_run(plan, f"{PREFIX}-anchor", [NET_A], {}, ["sleep", "infinity"])
+        podman_run(plan, f"{PREFIX}-anchor", [f"{NET_A}:ip={ANCHOR}"], {}, ["sleep", "infinity"])
         podman_run(plan, f"{PREFIX}-peer", [f"{NET_B}:ip={PEER}"], {},
                    ["python3", "-m", "http.server", str(PEER_PORT), "--bind", "0.0.0.0"])
         bridges = {NET_A: bridge(plan, NET_A), NET_B: bridge(plan, NET_B)}

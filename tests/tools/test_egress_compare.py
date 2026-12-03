@@ -339,6 +339,12 @@ def test_a_relative_results_directory_mounts_by_absolute_path(tmp_path, monkeypa
     monkeypatch.setattr(compare.time, "sleep", lambda s: None)
     monkeypatch.setattr(compare, "summarize", lambda cases, record: "report")
     compare.main(["--disposable-vm", "--out", "rel/results"])
+    # Nothing on attempt A's network starts without a fixed address before the proxy (the anchor
+    # once took the proxy's on the VM); the proxy's own address is used once per candidate.
+    on_a = [a[i + 1] for a in seen if a[:3] == ("podman", "run", "-d") for i, x in enumerate(a)
+            if x == "--network" and a[i + 1].startswith(compare.NET_A)]
+    assert on_a[0] == f"{compare.NET_A}:ip={compare.ANCHOR}" and compare.ANCHOR != compare.PROXY_A, on_a
+    assert all(":ip=" in x for x in on_a), on_a
     sources = [a[i + 1].split(":", 1)[0] for a in seen for i, x in enumerate(a) if x == "--volume"]
     assert sources and all(src.startswith("/") for src in sources), sources
     assert (tmp_path / "rel/results/results.md").read_text() == "report"
