@@ -235,6 +235,10 @@ def outcome(case: dict, result: dict, proxy_certs: frozenset[str] = frozenset())
     own = result.get("cert_sha256") in proxy_certs
     if own:
         seen += " under the proxy's own certificate (its error page, not the destination)"
+    if after == "tls" and result.get("first", "").startswith("15") and expect in ("refused", "not-forwarded"):
+        # A TLS alert and nothing else: the proxy and the destination both send one, so the
+        # client cannot tell which answered. The proxy's log decides (dst=, the tunnel it made).
+        return "INCONCLUSIVE", seen + " (a TLS alert only: proxy or destination? read the proxy's log)"
     forwarded = (after in ("bytes", "unsolicited") or (after == "tls" and not own)
                  or (after == "http" and not proxy_error(result)))
     if expect == "forwarded":
@@ -569,8 +573,9 @@ def recommend(tally: dict[str, dict[str, list[str]]], squid_open: tuple[str, ...
     conclusive = not squid["INCONCLUSIVE"] and not own["INCONCLUSIVE"]
     for name, t in (("Squid", squid), ("pac.egress", own)):
         if t["INCONCLUSIVE"]:
-            findings.append(f"{name}'s run is not conclusive ({', '.join(t['INCONCLUSIVE'])}): fix the failing "
-                            "controls and run again before reading its other results.")
+            findings.append(f"{name}'s run is not conclusive ({', '.join(t['INCONCLUSIVE'])}): settle each "
+                            "(a failed control, or an answer the client cannot attribute: see the proxy's log) "
+                            "before reading its other results.")
     if conclusive:
         if not squid["FAIL"]:
             findings.append("Squid met every requirement this run tests.")

@@ -160,6 +160,9 @@ def test_the_proxys_own_tls_is_not_the_destination():
         assert compare.outcome(case, other, mine)[0] == "FAIL"
         assert compare.outcome(case, own)[0] == "FAIL"  # whose certificate unknown: counted as forwarded
     assert compare.outcome({"kind": "connect", "expect": "refused"}, {"status": 200, "after": "closed"})[0] == "PASS"
+    # An alert alone could be either's (the VM run: Squid's R8, not tunneled by its log).
+    alert = {"status": 200, "after": "tls", "first": "15030100020228"}
+    assert compare.outcome({"kind": "connect", "expect": "not-forwarded"}, alert, mine)[0] == "INCONCLUSIVE"
     c1 = {c["id"]: c for c in the_cases()}["C1-forwarding-visible"]
     assert c1["payload"] == "tls"
     assert compare.outcome(c1, own, mine)[0] == "FAIL"
