@@ -29,7 +29,13 @@ need() { for o in "$@"; do has "$o" || refuse "$mp is not mounted $o ($opts)"; d
 rel="${w%/*}"; rel="${rel##*/}/${w##*/}"      # runs/<run>/<dir> -> <run>/<dir>
 seen_w= seen_s= dev_mount= crun_null_dev=
 empty_dir() {
-  [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || refuse "$1 is not a readable directory"
+  [ -d "$1" ] && [ -x "$1" ] || refuse "$1 is not a searchable directory"
+  if [ ! -r "$1" ]; then
+    # SELinux may let a type search crun's mask but not list it (container_engine_t, Codex's).
+    # Only a tmpfs comes here: an empty tmpfs directory has size 40 (2 entries of 20) and 2 links.
+    [ "$(stat -c %s:%h "$1" 2>/dev/null)" = 40:2 ] || refuse "$1 is not empty (unlistable, not an empty tmpfs)"
+    return 0
+  fi
   for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     if [ -e "$f" ] || [ -L "$f" ]; then refuse "$1 is not empty"; fi
   done

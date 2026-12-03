@@ -7,6 +7,7 @@ import subprocess
 import os
 import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -395,7 +396,7 @@ GOOD = [  # what a check's container showed under rootless Podman 5.4 (docs/phas
 ]
 
 
-def run_guard(tmp_path, lines, secrets_files=(), mask_files=(), guard=sandbox.GUARD_NAME):
+def run_guard(tmp_path, lines, secrets_files=(), mask_files=(), guard=sandbox.GUARD_NAME, mask=None):
     """The guard script, reading `lines` instead of its own mount table and a stand-in
     /run/secrets: (exit code, stderr). The command it execs is `true`."""
     table = tmp_path / "mountinfo"
@@ -404,7 +405,7 @@ def run_guard(tmp_path, lines, secrets_files=(), mask_files=(), guard=sandbox.GU
     secrets.mkdir(exist_ok=True)
     for name in secrets_files:
         (secrets / name).write_text("x")
-    mask = tmp_path / "crun-mask"
+    mask = mask or tmp_path / "crun-mask"
     mask.mkdir(exist_ok=True)
     for name in mask_files:
         (mask / name).write_text("x")
@@ -432,6 +433,27 @@ def test_the_guard_accepts_root_podman_crun_masks(tmp_path):
     assert run_guard(tmp_path, lines) == (0, "")
     code, err = run_guard(tmp_path, lines, mask_files=[".hidden"])
     assert code == 126 and "crun-mask is not empty" in err
+
+
+@pytest.mark.skipif(os.geteuid() == 0 or not Path("/dev/shm").is_dir(), reason="needs a non-root user and a tmpfs")
+def test_a_mask_its_type_may_search_but_not_list_is_checked_by_size(tmp_path):
+    """Root Podman on the VM, Codex's container_engine_t: crun's mask is searchable, not listable
+    (stage 2.10, 2026-12-03). The guard then needs an empty tmpfs directory: size 40, 2 links."""
+    lines = [line for line in GOOD if line.split()[4] != "/proc/acpi"]
+    lines.append("17 2 0:28 /crun/.empty-directory /proc/acpi ro,nosuid,nodev - tmpfs tmpfs rw")
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as shm:
+        mask = Path(shm) / "crun-mask"  # run_guard's stand-in, on a tmpfs
+        mask.mkdir()
+        try:
+            mask.chmod(0o311)
+            assert run_guard(tmp_path, lines, mask=mask) == (0, "")
+            mask.chmod(0o711)
+            (mask / ".hidden").write_text("x")
+            mask.chmod(0o311)
+            code, err = run_guard(tmp_path, lines, mask=mask)
+            assert code == 126 and "is not empty (unlistable" in err
+        finally:
+            mask.chmod(0o755)
 
 
 @pytest.mark.parametrize("line, why", [
