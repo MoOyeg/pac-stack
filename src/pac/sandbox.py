@@ -131,18 +131,22 @@ class Sandbox:
     # A network other than none reaches the host's own listeners (docs/configuration.md): that is
     # an exposure the operator acknowledges, not isolation. from_routes refuses it unacknowledged.
     host_exposure_acknowledged: bool = False
+    attempt_hostblock_required: bool = False  # deployed attempts check the Podman host's firewall
 
     @classmethod
     def from_routes(cls, routes: Routes) -> Sandbox:
         data = dict(routes.sandbox or {})
         unknown = set(data) - {"image", "runs_host_dir", "network", "user", "memory", "pids", "tmp_size",
                                "cgroup_parent", "podman", "podman_args", "environment", "concurrency",
-                               "host_exposure_acknowledged"}
+                               "host_exposure_acknowledged", "attempt_hostblock_required"}
         if unknown:
             raise ValueError(f"routes.yaml sandbox: unknown keys {sorted(unknown)}")
         for key in ("image", "runs_host_dir"):
             if not str(data.get(key, "")).strip():
                 raise ValueError(f"routes.yaml sandbox: {key} is required")
+        attempt_hostblock_required = data.get("attempt_hostblock_required", False)
+        if not isinstance(attempt_hostblock_required, bool):
+            raise TypeError("routes.yaml sandbox: attempt_hostblock_required must be a boolean")
         sb = cls(
             image=str(data["image"]), runs_dir=routes.runs_dir, runs_host_dir=str(data["runs_host_dir"]),
             network=str(data.get("network", "none")), user=str(data.get("user", "2001:2000")),
@@ -153,6 +157,7 @@ class Sandbox:
             environment={str(k): str(v) for k, v in (data.get("environment") or {}).items()},
             concurrency=int(data.get("concurrency", 4)),
             host_exposure_acknowledged=data.get("host_exposure_acknowledged", False) is True,
+            attempt_hostblock_required=attempt_hostblock_required,
         )
         if not PurePosixPath(sb.runs_host_dir).is_absolute():
             raise ValueError("routes.yaml sandbox: runs_host_dir must be absolute")

@@ -739,8 +739,9 @@ and nothing reaches the destination, when:
 A ClientHello split across TCP writes is read whole. Tunnels end after 900 s with no traffic
 either way, and half-close correctly.
 
-**Why a custom proxy at all: not yet established.** Maintaining security-sensitive network
-code is a cost to avoid if an existing proxy meets the requirements.
+**Proxy choice: `pac.egress`.** Run G satisfied all 41 checks with `pac.egress`, including
+R8, which requires refusing a ClientHello without SNI. The Squid configuration under test
+forwarded that ClientHello. A Squid configuration that refuses missing SNI remains untested.
 - **Squid** (packaged and supported on RHEL and Fedora) is the first candidate:
   - CONNECT and port ACLs;
   - `dstdomain` allowlists;
@@ -758,8 +759,6 @@ code is a cost to avoid if an existing proxy meets the requirements.
 - **The plan:**
   - run the cases in `test_pac_egress.py`, as black-box requirements, against Squid on the VM;
   - keep `pac.egress` only for a requirement Squid fails, and say which;
-  - until then, `pac.egress` serves as the executable statement of the requirements, not as
-    the chosen proxy.
 - **The comparison is repeatable** (*prepared 2026-12-02, run on the VM 2026-12-03*):
   `tools/egress-compare/compare.py` runs both candidates on the VM through the same 41 cases.
   - **VM result** (run G, `8cf6b50`, with the host block;
@@ -770,7 +769,6 @@ code is a cost to avoid if an existing proxy meets the requirements.
     host block, both candidates' attempt networks reach the host (R11: the gateway,
     `host.containers.internal`, and the bridge's IPv6 link-local address). With
     `pac.hostblock`, none of them does.
-    **No proxy is chosen yet**: the decision is the owner's, on this evidence.
   - **Upstream evidence.** The proxies' only resolver is a DNS fixture that rebinds controlled
     names to a trap address. A capture in the proxy's namespace records what each case sent
     upstream. Squid's log lines are matched to cases by the client's port. A refusal case that
@@ -888,7 +886,7 @@ subject to the answer:
 |---|---|---|
 | 0 *(done, tested locally)* | For checks: the mount guard (destination, filesystem, source, options, propagation; builtins only; no image entrypoint) and the `/run/secrets` mask. Exposure acknowledgement in `routes.yaml` and the worker log. The non-secret `environment` schema and `CredentialRef`, resolved by Podman. The egress proxy's destination enforcement (`pac.egress`). The Temporal authorization matrix harness | — |
 | 1 | Repeat `validate-sandbox-host.sh` with the revised guard under root Podman and SELinux. Continue to the network probes after the mount checks pass. *Done for checks on the VM (46/46, 2026-12-01). For attempts: the attempt tests under root Podman passed (VM stage 2.10, 41/41 at `762a22c`, 2026-12-03), after a guard fix for Codex's `container_engine_t`* | a fresh VM snapshot |
-| 2 | Attempt egress: a per-attempt internal network and proxy (Squid or `pac.egress`, chosen on the VM); allowlists discovered on the VM with dummy credentials, then enforced. *Compared on the VM (2026-12-03, run G): pac.egress met every case; Squid failed only R8 (a ClientHello without SNI is forwarded). Both pass rebinding (R13). The host block (`pac.hostblock`) closes the R11 routes to the host for both; it is VM-tested in the harness, not deployed. The proxy choice is the owner's* | step 1 |
+| 2 | Attempt egress: a per-attempt internal network and `pac.egress` proxy, with allowlists discovered on the VM with dummy credentials and then enforced. The deployer installs `pac-attempt-hostblock.service`, which applies the host input policy at boot for the reserved `pac-at-*` bridge names. Deployed routes require the host-side launcher to verify the live policy before each launch. Redeploy and verify on the disposable VM, then wire the per-attempt network and proxy | step 1 |
 | 3 | Attempt launcher: attempt spec, expected mounts per role (rw/ro), the guard per attempt, scratch budget, transcript; `run_agent` through it with its interface unchanged; real-Podman tests that a reviewer cannot write and attempts cannot see each other, plus cancel, timeout and budget. *Account-independent part implemented and tested locally (`pac.attempt`), not wired: `run_agent` switches after steps 1–2 pass on the VM and an attempt can reach its account's login (step 5)* | steps 1–2; account mounts wait for step 5 |
 | 4 | Temporal, if approved: B (mTLS), then C (roles, `internal-frontend`), each its own deployment, rejection tests from the matrix harness. Only after step 3, so no process that runs agent commands ever holds a Temporal credential | **the authorization decision**; step 3 |
 | 5 | Accounts: layout, login, copy migration with a dry run, leases, revocation, output gates | **the current layout (asked)** |

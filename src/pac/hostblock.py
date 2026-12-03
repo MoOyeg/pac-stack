@@ -20,19 +20,26 @@ can still reach an attempt's containers; an attempt cannot open anything to the 
 The table is separate from netavark's: a drop in any base chain is final, so netavark's own
 rules cannot reopen what this one drops.
 
-NOT DEPLOYED: the evaluation harness (tools/egress-compare --host-block) applies it on the
-disposable VM. The deployment applies it when attempt networks exist (implementation step 2).
+The deployed table covers a reserved bridge prefix even before Podman creates the bridges.
+Only IPv4 gateway addresses explicitly registered for their bridge can receive DNS. The VM
+comparison uses a separate table for its temporary networks.
 """
 
 from __future__ import annotations
 
+import argparse
 import ipaddress
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 
-TABLE = "pac_attempt_hostblock"
+TABLE = "pac_eval_attempt_hostblock"
 PRIORITY = "filter - 10"  # before the default filter chains, netavark's included
+DEPLOYED_TABLE = "pac_attempt_hostblock"
+BRIDGE_PREFIX = "pac-at-"
+_DNS_SET = "dns_gateways"
+_NFT_TIMEOUT = 10
 _IFNAME = re.compile(r"[A-Za-z0-9_.-]{1,15}")
 
 
@@ -79,3 +86,69 @@ def listing(nft: str = "nft") -> str:
     """The table as the kernel holds it, with its counters: evidence that it was in place."""
     done = subprocess.run([nft, "list", "table", "inet", TABLE], text=True, check=False, capture_output=True)
     return done.stdout if done.returncode == 0 else ""
+
+
+_DEPLOYED_RULES = (
+    "ct state established,related accept",
+    f"iifname . ip daddr @{_DNS_SET} udp dport 53 accept",
+    f"iifname . ip daddr @{_DNS_SET} tcp dport 53 accept",
+    f'iifname "{BRIDGE_PREFIX}*" counter drop',
+)
+_INPUT_CHAIN = "type filter hook input priority -10; policy accept;"
+_DNS_TYPE = "type ifname . ipv4_addr"
+
+
+class HostBlockError(RuntimeError):
+    """The launch host could not establish or verify its attempt firewall."""
+
+
+def _nft(nft: str, *args: str, rules: str | None = None) -> str:
+    try:
+        return subprocess.run([nft, *args], input=rules, text=True, check=True, capture_output=True,
+                              timeout=_NFT_TIMEOUT).stdout
+    except subprocess.CalledProcessError as exc:
+        raise HostBlockError(exc.stderr.strip() or f"nft exited with status {exc.returncode}") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise HostBlockError(str(exc)) from exc
+
+
+def install_deployed(nft: str = "nft") -> None:
+    """Install or update the live rules atomically, preserving registered DNS gateways."""
+    table = f"inet {DEPLOYED_TABLE}"
+    commands = [
+        f"add table {table}",
+        f"add set {table} {_DNS_SET} {{ {_DNS_TYPE}; }}",
+        f"add chain {table} input {{ {_INPUT_CHAIN} }}",
+        f"flush chain {table} input",
+        *(f"add rule {table} input {rule}" for rule in _DEPLOYED_RULES),
+    ]
+    _nft(nft, "-f", "-", rules="\n".join(commands) + "\n")
+    require_deployed(nft)
+
+
+def require_deployed(nft: str = "nft") -> None:
+    """Check the live policy, ignoring set entries and counters that change during normal use."""
+    actual = _nft(nft, "-s", "-t", "-y", "list", "table", "inet", DEPLOYED_TABLE)
+    expected = [
+        f"table inet {DEPLOYED_TABLE} {{",
+        f"set {_DNS_SET} {{", _DNS_TYPE, "}",
+        "chain input {", _INPUT_CHAIN, *_DEPLOYED_RULES, "}", "}",
+    ]
+    if [line.strip() for line in actual.splitlines() if line.strip()] != expected:
+        raise HostBlockError(f"live nftables policy for {DEPLOYED_TABLE} differs from the required policy")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Manage the attempt firewall on the Podman host.")
+    parser.add_argument("action", choices=("install", "check"))
+    args = parser.parse_args()
+    try:
+        (install_deployed if args.action == "install" else require_deployed)()
+    except HostBlockError as exc:
+        print(f"PAC attempt host block: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

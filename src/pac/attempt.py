@@ -44,7 +44,8 @@ import time
 from dataclasses import dataclass, field
 
 from pac import agent as pac_agent
-from pac.sandbox import EXIT_PODMAN, MOUNT_REFUSED, NOT_NAME, UNSAFE_ENV, Sandbox
+from pac import hostblock
+from pac.sandbox import EXIT_PODMAN, MOUNT_REFUSED, NOT_NAME, UNSAFE_ENV, Sandbox, SandboxError
 from pac.verify import EXIT_NOT_RUN
 
 log = logging.getLogger("pac.attempt")
@@ -104,7 +105,8 @@ class AttemptSpec:
 
 class AttemptLauncher:
     """Runs attempts in containers, on a Sandbox's settings (its runs directory, user, limits,
-    slice, Podman). `image` is the agent image (the CLIs); the check image is the Sandbox's."""
+    slice, Podman). `image` is the agent image (the CLIs); the check image is the Sandbox's.
+    When the deployment requires the host block, the launcher must run on the Podman host."""
 
     def __init__(self, sandbox: Sandbox, image: str, *, network: str = "none",
                  selinux_types: dict[str, str] | None = None):
@@ -167,6 +169,11 @@ class AttemptLauncher:
             def stop(_elapsed):
                 reason, last[0] = pac_agent.over_budget(budget, last[0], time.monotonic())
                 return reason
+        if self.sandbox.attempt_hostblock_required:
+            try:
+                hostblock.require_deployed()
+            except hostblock.HostBlockError as exc:
+                raise SandboxError(f"attempt host block preflight failed: {exc}") from exc
         self.sandbox.verify_source(spec.workdir)  # last thing before Podman mounts it
         done = self.sandbox.supervise(name, argv, spec.timeout, heartbeat, split=True,
                                       limits=(STDOUT_LIMIT, STDERR_LIMIT), stop=stop)

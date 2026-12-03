@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import test_pac_sandbox as base
 
-from pac import activities, attempt, sandbox
+from pac import activities, attempt, hostblock, sandbox
 from pac import agent as pac_agent
 
 calls, home, runs, sb, workdir = base.calls, base.home, base.runs, base.sb, base.workdir
@@ -127,6 +127,38 @@ def test_an_attempt_runs_and_is_classified_as_run_agents_is(sb, home, workdir):
     # The same output, classified in-process, gives the same result.
     same = pac_agent.outcome("claude", ["claude"], CLAUDE_OK + "\n", "chatter\n", 0, 0.0)
     assert (same.status, same.message) == (result.status, result.message)
+
+
+@pytest.mark.parametrize("rules", [
+    "",
+    'chain input {\n type filter hook input priority -10; policy accept;\n iifname "pac-at-*" counter drop\n}',
+    """table inet pac_attempt_hostblock {
+        set dns_gateways {
+            type ifname . ipv4_addr
+        }
+        chain input {
+            type filter hook input priority -10; policy accept;
+            ct state established,related accept
+            iifname . ip daddr @dns_gateways udp dport 53 accept
+            iifname . ip daddr @dns_gateways tcp dport 53 accept
+            iifname "pac-at-*" counter drop
+        }
+    }""",
+])
+def test_host_preflight_checks_live_rules_before_launch(sb, home, workdir, monkeypatch, rules):
+    def listing(nft, *args, **kwargs):
+        assert args == ("-s", "-t", "-y", "list", "table", "inet", "pac_attempt_hostblock")
+        return rules
+
+    monkeypatch.setattr(hostblock, "_nft", listing)
+    launcher = attempt.AttemptLauncher(dataclasses.replace(sb, attempt_hostblock_required=True), "stub-image")
+    command = ["bash", "-c", f"echo '{CLAUDE_OK}'"]
+    if rules.startswith("table inet"):
+        assert launcher.run(spec(workdir), command=command).status == "ok"
+    else:
+        with pytest.raises(sandbox.SandboxError, match="host block preflight failed"):
+            launcher.run(spec(workdir), command=command)
+        assert not any(call[0] == "run" for call in calls(home))
 
 
 def test_a_mount_guard_refusal_or_a_podman_failure_is_told_apart(sb, workdir):

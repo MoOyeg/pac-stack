@@ -180,6 +180,29 @@
   register: pac_auth_file
 
 # ---- Containers --------------------------------------------------------------------------
+- name: Install nftables for the attempt host block
+  ansible.builtin.package:
+    name: nftables
+    state: present
+
+- name: Install the attempt host block helper
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../src/pac/hostblock.py"
+    dest: /usr/local/libexec/pac-stack/hostblock.py
+    owner: root
+    group: root
+    mode: "0644"
+  register: pac_hostblock_helper
+
+- name: Install the attempt host block unit
+  ansible.builtin.copy:
+    src: pac-attempt-hostblock.service
+    dest: /etc/systemd/system/pac-attempt-hostblock.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: pac_hostblock_unit
+
 - name: Agents' shared limits
   ansible.builtin.copy:
     dest: /etc/systemd/system/pac-agents.slice
@@ -262,6 +285,24 @@
 - name: Load the units
   ansible.builtin.systemd_service:
     daemon_reload: true
+
+- name: Check whether the attempt host block needs to be reapplied
+  ansible.builtin.command: /usr/bin/python3 -I /usr/local/libexec/pac-stack/hostblock.py check
+  register: pac_hostblock_check
+  changed_when: false
+  failed_when: false
+
+- name: Enable and apply the attempt host block
+  ansible.builtin.systemd_service:
+    name: pac-attempt-hostblock.service
+    enabled: true
+    state: >-
+      {{ 'restarted' if (pac_hostblock_helper.changed or pac_hostblock_unit.changed
+                         or pac_hostblock_check.rc | default(1) != 0) else 'started' }}
+
+- name: Verify the live attempt host block
+  ansible.builtin.command: /usr/bin/python3 -I /usr/local/libexec/pac-stack/hostblock.py check
+  changed_when: false
 
 - name: Mirror the repositories now
   ansible.builtin.systemd_service:

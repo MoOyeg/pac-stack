@@ -1,0 +1,11 @@
+[Unit]
+Description=PAC attempt network host firewall
+After=nftables.service firewalld.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/pac-stack/hostblock.py install
+
+[Install]
+WantedBy=multi-user.target

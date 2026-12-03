@@ -45,7 +45,8 @@ CLI_OK = {"claude": """printf '%s\\n' '{"result": "done", "is_error": false}' >&
 # The deployer's sandbox section, rendered with ansible/roles/common/defaults (pac_network none).
 RENDERED_SANDBOX = {"image": "localhost/pac-stack/pac-agent:latest", "runs_host_dir": "/var/lib/pac-stack/pac/runs",
                     "network": "none", "user": "2001:2000", "memory": "4G", "pids": 1024, "tmp_size": "2G",
-                    "cgroup_parent": "pac-agents.slice", "podman": "podman-remote", "concurrency": 4}
+                    "cgroup_parent": "pac-agents.slice", "podman": "podman-remote", "concurrency": 4,
+                    "attempt_hostblock_required": True}
 
 
 def _run(*args):
@@ -93,6 +94,7 @@ def test_the_launcher_takes_the_deployers_settings(tmp_path):
                                       "runs_dir": "/var/lib/pac/runs", "sandbox": RENDERED_SANDBOX, "routes": {}}))
     runs = tmp_path / "runs"
     launcher = launcher_for(routes, runs)
+    assert "attempt_hostblock_required: true" in block and launcher.sandbox.attempt_hostblock_required
     spec = attempt.AttemptSpec(run_id="r1", stage="review", role="reviewer", cli="codex", model="m",
                                workdir=str(runs / "r1" / "repo"), prompt="p", max_turns=1, timeout=60)
     args = launcher.argv(spec, "n", ["true"])
