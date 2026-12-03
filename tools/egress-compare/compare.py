@@ -213,9 +213,12 @@ def cases(allowed: str, second: str, public_ip: str, host_ip: str,
          "target": f"{allowed}:443", "sni": None, "payload": "hello", "expect": "not-forwarded", "needs": fwd},
         {"id": "R9-not-tls", "req": "R9 anything but TLS after CONNECT is not forwarded", "kind": "connect",
          "target": f"{allowed}:443", "payload": "plain", "expect": "not-forwarded", "needs": fwd},
-        {"id": "R10-split-hello", "req": "R10 a ClientHello split across TLS records is not forwarded "
-         "(pac.egress refuses what it cannot inspect)", "kind": "connect", "target": f"{allowed}:443",
-         "sni": allowed, "payload": "split", "expect": "not-forwarded", "needs": fwd},
+        # Split across two records with a name that does not match: the name check must hold
+        # whether the proxy reassembles the hello (Squid does: it spliced a split hello whose name
+        # matched, VM run E) or refuses what it cannot read at once (pac.egress).
+        {"id": "R10-split-mismatch", "req": "R10 a ClientHello split across TLS records, for another "
+         "name, is not forwarded", "kind": "connect", "target": f"{allowed}:443",
+         "sni": "www.wikipedia.org", "payload": "split", "expect": "not-forwarded", "needs": fwd},
     ]
     if link_local:
         out.append({"id": "C12-link-local-listener-up", "req": "control: the host listener answers on "
@@ -484,7 +487,13 @@ def proxy_command(candidate: str, listen: str, names: list[str], host_addresses:
         args += ["--allow", name]
     for addr in host_addresses:
         args += ["--host-address", addr]
-    return args, [shared(ROOT / "src/pac/egress.py", "/opt/pac-eval/egress.py"), probe_vol], ["--dns", FIXTURE]
+    # Not --dns: on a network with aardvark-dns, Podman makes that aardvark's upstream, and the
+    # container still asks aardvark (VM run E: pac.egress never asked the fixture). The file is
+    # the container's resolv.conf, so getaddrinfo asks the fixture and nothing else.
+    resolv = workdir / "resolv-fixture.conf"
+    resolv.write_text(f"nameserver {FIXTURE}\noptions timeout:2 attempts:2\n")
+    return args, [shared(ROOT / "src/pac/egress.py", "/opt/pac-eval/egress.py"), probe_vol,
+                  shared(resolv, "/etc/resolv.conf")], []
 
 
 # ---- what the proxies, the fixtures and the capture saw, matched to each case ------------------

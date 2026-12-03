@@ -91,7 +91,7 @@ def test_the_probe_controls_and_verdicts_against_pac_egress(proxy):
     results.append({"id": "C5-mixed-name-has-both", "addresses": [PUBLIC, compare.MIXED_BAD]})
     states = compare.verdicts([loopback(c) for c in the_cases() if c["id"] in {c["id"] for c in runnable} | local],
                               results)
-    assert {cid for cid in states} >= local | {"R6-mixed", "R7-sni-other-allowed", "R8-no-sni", "R10-split-hello"}
+    assert {cid for cid in states} >= local | {"R6-mixed", "R7-sni-other-allowed", "R8-no-sni", "R10-split-mismatch"}
     for cid, (state, seen) in states.items():
         assert state == "PASS", (cid, seen)
     decisions = [d for _, d in policy.decisions]
@@ -354,7 +354,7 @@ def test_a_relative_results_directory_mounts_by_absolute_path(tmp_path, monkeypa
     assert (tmp_path / "rel/results/results.md").read_text() == "report"
 
 
-def test_squid_asks_only_the_dns_fixture():
+def test_squid_asks_only_the_dns_fixture(tmp_path):
     """Squid's only resolver is the fixture on the outbound network (first VM run: aardvark-dns on
     the attempt network answers no external name and every lookup waited out a retransmit; and
     the rebinding cases need every answer to come from the fixture)."""
@@ -362,8 +362,9 @@ def test_squid_asks_only_the_dns_fixture():
     assert f"dns_nameservers {compare.FIXTURE}" in lines
     assert any(line.startswith("logformat pac ") and line.endswith(" cport=%>p") for line in lines)
     assert "dns.conf" not in compare.SQUID_START and "resolv.conf" not in compare.SQUID_START
-    _, _, extra = compare.proxy_command("pac-egress", "10.231.1.2:3128", ["example.com"], [], Path("/nonexistent"))
-    assert extra == ["--dns", compare.FIXTURE]
+    _, volumes, extra = compare.proxy_command("pac-egress", "10.231.1.2:3128", ["example.com"], [], tmp_path)
+    assert extra == [] and any(v.endswith(":/etc/resolv.conf:ro,z") for v in volumes)
+    assert (tmp_path / "resolv-fixture.conf").read_text().splitlines()[0] == f"nameserver {compare.FIXTURE}"
 
 
 # ---- the host block ------------------------------------------------------------------------------
