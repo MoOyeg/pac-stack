@@ -1,6 +1,6 @@
 # The egress comparison's one image (tools/egress-compare/compare.py): Squid for that candidate,
-# python3 for pac.egress, the client probe and the peer listener. Disposable VM only.
+# python3 for pac.egress, the probe, the peer listener and the fixtures; tcpdump for the capture. Disposable VM only.
 ARG BASE=registry.fedoraproject.org/fedora:45
 FROM ${BASE}
-RUN dnf install -y --setopt=install_weak_deps=False python3 squid openssl iproute && dnf clean all \
- && rpm -q squid python3 openssl > /usr/share/pac-eval-versions.txt
+RUN dnf install -y --setopt=install_weak_deps=False python3 squid openssl iproute tcpdump && dnf clean all \
+ && rpm -q squid python3 openssl tcpdump > /usr/share/pac-eval-versions.txt

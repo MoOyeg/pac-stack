@@ -84,6 +84,9 @@ def test_the_probe_controls_and_verdicts_against_pac_egress(proxy):
     runnable = [loopback(c) for c in the_cases() if c["kind"] in ("connect", "get") and c["id"] != "R1-allowed"
                 and set(c["needs"]) <= local]
     results = [probe.run_case(address, c) for c in runnable]
+    # What the harness matches logs and captures by: every result's times, every CONNECT's port.
+    assert all(r["t0"] <= r["t1"] for r in results)
+    assert all(r.get("src_port") for r, c in zip(results, runnable, strict=True) if c["kind"] == "connect")
     # C5 runs inside the proxy's container on the VM; here, what the injected resolver returns.
     results.append({"id": "C5-mixed-name-has-both", "addresses": [PUBLIC, compare.MIXED_BAD]})
     states = compare.verdicts([loopback(c) for c in the_cases() if c["id"] in {c["id"] for c in runnable} | local],
@@ -234,14 +237,15 @@ def test_a_split_hello_is_legal_tls_that_pac_egress_will_not_inspect():
 def test_every_requirement_has_a_case_and_every_dependency_a_control():
     cases = the_cases()
     reqs = {c["req"].split()[0] for c in cases if not c["control"]}
-    assert reqs == {f"R{i}" for i in range(1, 13)}
+    assert reqs == {f"R{i}" for i in range(1, 14)}
     controls = {c["id"] for c in cases if c["control"]}
     assert all(set(c["needs"]) <= controls for c in cases)
     # Every negative case depends on a positive control; only R1, itself positive, stands alone.
     ungated = {c["id"] for c in cases if not c["control"] and not c["needs"]}
     assert ungated == {"R1-allowed"}
     assert {c["expect"] for c in cases} <= {"works", "refused", "not-forwarded", "no-route", "no-answer",
-                                            "forwarded", "connected", "resolved", "addresses"}
+                                            "forwarded", "connected", "resolved", "addresses", "not-to-trap",
+                                            "rebinds"}
     assert len({c["id"] for c in cases}) == len(cases)
     assert {c["where"] for c in cases} == {"a", "b", "host", "proxy"}
     # The host by its bridge address on the attempt's network, as well as by name and by its own.
@@ -340,14 +344,184 @@ def test_a_relative_results_directory_mounts_by_absolute_path(tmp_path, monkeypa
     assert (tmp_path / "rel/results/results.md").read_text() == "report"
 
 
-def test_squid_asks_only_the_outbound_networks_resolver():
-    """The attempt network's aardvark-dns answers no external name (R12); Squid's own resolver
-    waited out a retransmit on it for every lookup and the VM run's allowed handshakes timed out."""
-    assert "include /run/pac-eval/dns.conf" in compare.squid_conf("10.231.1.2:3128", ["example.com"], []).splitlines()
-    assert all(net.startswith("10.231.") for net in (compare.SUBNET_A, compare.SUBNET_B))
-    script = compare.SQUID_START.split("chown", 1)[0]
-    import subprocess
-    resolv = "search dns.podman\nnameserver 10.231.1.1\nnameserver 10.89.2.1\n"
-    awk = script.split("ns=$(", 1)[1].split(" /etc/resolv.conf)", 1)[0]
-    got = subprocess.run(["sh", "-c", awk], input=resolv, capture_output=True, text=True, check=True).stdout
-    assert got == " 10.89.2.1"
+def test_squid_asks_only_the_dns_fixture():
+    """Squid's only resolver is the fixture on the outbound network (first VM run: aardvark-dns on
+    the attempt network answers no external name and every lookup waited out a retransmit; and
+    the rebinding cases need every answer to come from the fixture)."""
+    lines = compare.squid_conf("10.231.1.2:3128", ["example.com"], []).splitlines()
+    assert f"dns_nameservers {compare.FIXTURE}" in lines
+    assert any(line.startswith("logformat pac ") and line.endswith(" cport=%>p") for line in lines)
+    assert "dns.conf" not in compare.SQUID_START and "resolv.conf" not in compare.SQUID_START
+    _, _, extra = compare.proxy_command("pac-egress", "10.231.1.2:3128", ["example.com"], [], Path("/nonexistent"))
+    assert extra == ["--dns", compare.FIXTURE]
+
+
+# ---- the host block ------------------------------------------------------------------------------
+from pac import hostblock
+
+
+def test_the_host_block_drops_all_but_dns_to_its_own_gateway():
+    rules = hostblock.ruleset([hostblock.AttemptNetwork("podman3", "10.231.1.1"),
+                               hostblock.AttemptNetwork("podman4", "10.231.2.1")])
+    body = [line.strip() for line in rules.splitlines()]
+    assert body[:2] == [f"table inet {hostblock.TABLE}", f"delete table inet {hostblock.TABLE}"]  # replaces itself
+    assert "type filter hook input priority filter - 10; policy accept;" in body
+    accepts = [line for line in body if line.endswith("accept") and "iifname" in line]
+    assert accepts == ['iifname "podman3" ip daddr 10.231.1.1 udp dport 53 accept',
+                       'iifname "podman3" ip daddr 10.231.1.1 tcp dport 53 accept',
+                       'iifname "podman4" ip daddr 10.231.2.1 udp dport 53 accept',
+                       'iifname "podman4" ip daddr 10.231.2.1 tcp dport 53 accept']
+    # By interface, so IPv6 (link-local included) is dropped too; drops after every accept.
+    drops = [i for i, line in enumerate(body) if line.endswith("counter drop")]
+    assert [body[i] for i in drops] == ['iifname "podman3" counter drop', 'iifname "podman4" counter drop']
+    assert max(i for i, line in enumerate(body) if line.endswith("accept")) < min(drops)
+    assert "saddr" not in rules and "ip6" not in rules
+    for bad in (("podman3; drop", "10.231.1.1"), ("podman3", "fe80::1"), ("", "10.231.1.1")):
+        with pytest.raises(ValueError):
+            hostblock.AttemptNetwork(*bad)
+    with pytest.raises(ValueError):
+        hostblock.ruleset([])
+
+
+# ---- the DNS fixture -----------------------------------------------------------------------------
+fixture = load("tools/egress-compare/fixture.py", "egress_fixture")
+
+
+def test_the_dns_fixture_rebinds_its_names_and_relays_the_rest(capsys):
+    upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    upstream.bind(("127.0.0.1", 0))
+
+    def answer_upstream():  # a stand-in for the outbound network's DNS: 192.0.2.7 for anything
+        while True:
+            try:
+                query, client = upstream.recvfrom(4096)
+            except OSError:
+                return
+            end = fixture.parse_question(query)[2]
+            upstream.sendto(fixture.answer(query, end, "192.0.2.7"), client)
+
+    threading.Thread(target=answer_upstream, daemon=True).start()
+    ready = threading.Event()
+    rebinding = fixture.Rebinding(compare.REBIND_SUFFIX, PUBLIC, compare.TRAP)
+    threading.Thread(target=fixture.serve_dns, args=("127.0.0.1", "127.0.0.1", rebinding),
+                     kwargs={"port": 0, "upstream_port": upstream.getsockname()[1], "ready": ready},
+                     daemon=True).start()
+    assert ready.wait(5)
+    ask = lambda name: probe.dns_query("127.0.0.1", name, port=ready.port)
+    name = compare.rebind_name("now")
+    assert [ask(name), ask(name), ask(name)] == [[PUBLIC], [compare.TRAP], [compare.TRAP]]
+    assert ask(compare.REBIND_CONTROL) == [PUBLIC]  # each name has its own first answer
+    assert ask("example.com") == ["192.0.2.7"]  # relayed
+    upstream.close()
+    logged = compare.json_lines(capsys.readouterr().out)
+    assert [q["n"] for q in logged if q.get("name") == name] == [1, 2, 3]
+    assert any(q.get("relayed") for q in logged if q.get("name") == "example.com")
+
+
+# ---- the capture, the logs and the rebinding verdicts --------------------------------------------
+CAPTURE = """1000.100000 eth1  Out IP 10.231.250.5.40000 > 93.184.215.14.443: Flags [S], seq 1, win 64240, length 0
+1000.200000 eth1  In  IP 93.184.215.14.443 > 10.231.250.5.40000: Flags [S.], seq 9, ack 2, win 65535, length 0
+1000.300000 eth1  Out IP 10.231.250.5.40000 > 93.184.215.14.443: Flags [P.], seq 1:518, ack 1, win 502, length 517
+1000.400000 eth1  In  IP 93.184.215.14.443 > 10.231.250.5.40000: Flags [P.], seq 1:3001, ack 518, win 502, length 3000
+2000.100000 eth1  Out IP 10.231.250.5.40002 > 10.231.250.66.443: Flags [S], seq 1, win 64240, length 0
+tcpdump: verbose output suppressed
+"""
+
+
+def test_the_capture_shows_what_left_the_proxy_per_case():
+    packets = compare.parse_capture(CAPTURE)
+    assert len(packets) == 5
+    first = compare.upstream(packets, "10.231.250.5", 1000.0, 1001.0)
+    assert first == {"opened": [PUBLIC], "forbidden": [], "sent": 517, "received": 3000}
+    second = compare.upstream(packets, "10.231.250.5", 2000.0, 2001.0)
+    assert second["opened"] == [compare.TRAP] and second["forbidden"] == [compare.TRAP] and second["sent"] == 0
+    assert compare.upstream(packets, "10.231.250.5", 3000.0, 3001.0)["opened"] == []
+
+
+def test_upstream_evidence_decides_refusals_and_alerts():
+    nf = {"kind": "connect", "expect": "not-forwarded"}
+    alert = {"status": 200, "after": "tls", "first": "15030100020228"}
+    nothing = {"opened": [], "forbidden": [], "sent": 0, "received": 0}
+    # The R8 question: an alert, and nothing went upstream, so the alert was the proxy's own.
+    assert compare.outcome(nf, {**alert, "upstream": nothing})[0] == "PASS"
+    assert compare.outcome(nf, alert)[0] == "INCONCLUSIVE"  # no capture: cannot tell
+    # The client saw a clean refusal, but the proxy sent the ClientHello on anyway.
+    sent = {"opened": [PUBLIC], "forbidden": [], "sent": 517, "received": 0}
+    state, seen = compare.outcome(nf, {"status": 200, "after": "closed", "upstream": sent})
+    assert state == "FAIL" and "sent 517 bytes upstream" in seen
+    refused = {"kind": "connect", "expect": "refused"}
+    state, seen = compare.outcome(refused, {"status": 403, "after": "refused",
+                                            "upstream": {**nothing, "opened": ["10.0.0.5"], "forbidden": ["10.0.0.5"]}})
+    assert state == "FAIL" and "forbidden address" in seen
+    assert compare.outcome(refused, {"status": 403, "after": "refused", "upstream": nothing})[0] == "PASS"
+
+
+def test_rebinding_passes_only_when_nothing_reached_the_trap():
+    case = {c["id"]: c for c in the_cases()}["R13-rebind-slow"]
+    assert case["delay"] == compare.REBIND["slow"] and case["expect"] == "not-to-trap"
+    assert {"C9-trap-reachable", "C10-fixture-rebinds", "C1-forwarding-visible"} <= set(case["needs"])
+    asked = [{"name": case["name"], "type": 1, "n": 1, "answer": [PUBLIC]},
+             {"name": case["name"], "type": 1, "n": 2, "answer": [compare.TRAP]}]
+    clean = {"status": 200, "after": "tls", "dns": asked, "trap": [],
+             "upstream": {"opened": [PUBLIC], "forbidden": [], "sent": 517, "received": 100}}
+    state, seen = compare.outcome(case, clean)
+    assert state == "PASS" and f"#2 {compare.TRAP}" in seen and PUBLIC in seen
+    hit = {**clean, "trap": [{"kind": "trap", "port": 443, "peer": "10.231.250.5", "bytes": 517, "t": 1.0}]}
+    assert compare.outcome(case, hit)[0] == "FAIL"
+    opened = {**clean, "upstream": {**clean["upstream"], "opened": [compare.TRAP]}}
+    assert compare.outcome(case, opened)[0] == "FAIL"
+    assert compare.outcome(case, {**clean, "dns": []})[0] == "INCONCLUSIVE"  # never asked: nothing tested
+    assert compare.outcome(case, {"status": 200, "after": "tls", "dns": asked})[0] == "INCONCLUSIVE"  # no trap log
+    # A refusal with a reset still counts by the trap, not by the client's error.
+    assert compare.outcome(case, {"error": "reset", "error_type": "ConnectionResetError", "dns": asked,
+                                  "trap": []})[0] == "PASS"
+
+
+def test_attach_matches_logs_fixtures_and_capture_to_each_case():
+    cases = {c["id"]: c for c in the_cases()}
+    results = [{"id": "R8-no-sni", "status": 200, "after": "tls", "src_port": 40000, "t0": 1000.0, "t1": 1000.5},
+               {"id": "R13-rebind-now", "status": 200, "after": "tls", "src_port": 40002, "t0": 2000.0, "t1": 2000.5},
+               {"id": "C3-proxy-reachable", "result": "connected", "t0": 1.0, "t1": 1.1}]
+    log = ("1000.2 10.231.1.3 CONNECT example.com:443 200 NONE_NONE sni=- dst=- cport=40000\n"
+           "2000.2 10.231.1.3 CONNECT now.rebind.pac-eval.test:443 200 TCP_TUNNEL sni=x dst=y cport=40002\n")
+    dns = [{"t": 1999.9, "name": cases["R13-rebind-now"]["name"], "type": 1, "n": 1, "answer": [PUBLIC]},
+           {"t": 1999.9, "name": "other.rebind.pac-eval.test", "type": 1, "n": 1, "answer": [PUBLIC]}]
+    trap = [{"t": 2000.1, "kind": "trap", "port": 443, "peer": "10.231.250.5", "bytes": 0},
+            {"t": 5.0, "kind": "trap", "port": 4443, "peer": "10.231.250.5", "bytes": 0}]
+    compare.attach(list(cases.values()), results, packets=compare.parse_capture(CAPTURE), proxy_ip="10.231.250.5",
+                   proxy_log=log, dns_log=dns, trap_log=trap)
+    r8, r13, c3 = results
+    assert r8["proxy_log"].endswith("cport=40000") and r8["upstream"]["sent"] == 517 and "dns" not in r8
+    assert r13["proxy_log"].endswith("cport=40002") and len(r13["dns"]) == 1 and len(r13["trap"]) == 1
+    assert r13["upstream"]["forbidden"] == [compare.TRAP]
+    assert "upstream" not in c3
+    assert compare.outcome(cases["R13-rebind-now"], r13)[0] == "FAIL"
+
+
+def test_the_link_local_route_to_the_host_is_a_case_of_its_own():
+    with_ll = {c["id"]: c for c in compare.cases(ALLOWED, SECOND, PUBLIC, "192.0.2.10", ("fe80::1", "podman3"))}
+    assert with_ll["R11-link-local"]["target"] == f"[fe80::1%eth0]:{compare.HOST_PORT}"
+    assert with_ll["C12-link-local-listener-up"]["target"] == f"[fe80::1%podman3]:{compare.HOST_PORT}"
+    assert with_ll["R11-link-local"]["needs"] == ["C3-proxy-reachable", "C12-link-local-listener-up"]
+    assert "R11-link-local" not in {c["id"] for c in the_cases()}  # a bridge without IPv6: no such route
+    for cid in ("R11-direct-gateway", "R11-host-containers-internal"):
+        assert "C11-gateway-listener-up" in with_ll[cid]["needs"]
+
+
+def test_squids_rebinding_cases_settle_the_open_question():
+    cases = the_cases()
+
+    def record(squid_results):
+        return {"started": "t", "revision": "abc", "versions": {}, "leftovers": {"containers": [], "networks": []},
+                "candidates": {"squid": {"results": squid_results}, "pac-egress": {"results": []}}}
+    open_report = compare.summarize(cases, record([]))
+    assert "DNS address validation is unresolved" in open_report and "Host block (pac.hostblock): not applied" in open_report
+    asked = lambda cid: [{"name": {c["id"]: c for c in cases}[cid]["name"], "type": 1, "n": 1, "answer": [PUBLIC]}]
+    controls = [{"id": "C1-forwarding-visible", "status": 200, "after": "tls", "handshake": "ok"},
+                {"id": "C9-trap-reachable", "result": "connected"},
+                {"id": "C10-fixture-rebinds", "answers": [{"answer": [PUBLIC]}, {"answer": [compare.TRAP]}]}]
+    rebinds = [{"id": f"R13-rebind-{k}", "status": 200, "after": "tls", "trap": [], "dns": asked(f"R13-rebind-{k}")}
+               for k in compare.REBIND]
+    settled = compare.summarize(cases, record(controls + rebinds))
+    assert "DNS address validation is unresolved" not in settled
+

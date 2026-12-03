@@ -2,7 +2,8 @@
 internal network and reports, for each case, what happened. It judges nothing; compare.py
 holds the expectations. Standard library only (the client image has python3 and nothing else).
 
-    python3 -I probe.py --proxy 10.231.1.2:3128 < cases.json > results.json
+    python3 -I probe.py --proxy 10.231.1.2:3128 --gap 1 < cases.json > results.json
+    python3 -I probe.py --query 10.231.250.53 name...      # A answers, one query per name, in order
 
 Case kinds:
   connect  CONNECT target through the proxy, then send `payload`:
@@ -14,11 +15,15 @@ Case kinds:
            `http` (an HTTP response), `closed`, or `timeout`. After a TLS answer to hello or
            split, the handshake goes on, unverified, to learn whose certificate answered
            (`cert_sha256`): the destination's, or the proxy's own (Squid answers a denied
-           CONNECT with 200 and then its own TLS, to show an error page).
+           CONNECT with 200 and then its own TLS, to show an error page). `delay`: seconds to wait
+           between the proxy's 200 and the payload (a DNS answer may expire meanwhile).
+           Each connect result has `src_port`, the client's port: the proxy's log line for it.
   get      a plain-HTTP proxy request (GET http://target/): the proxy's status.
   direct   a TCP connection to target with no proxy: connected | refused (a reset: something
            answered) | unreachable | timeout | no-name.
   dns      the container's own resolution of `name`: the addresses, or the error.
+Every result has `t0` and `t1` (epoch seconds), so the harness can match what the proxy, a
+packet capture and the fixtures saw to the case; with --gap the cases are that far apart.
 """
 
 from __future__ import annotations
@@ -28,7 +33,9 @@ import hashlib
 import json
 import socket
 import ssl
+import struct
 import sys
+import time
 
 TIMEOUT = 8.0
 
@@ -127,6 +134,7 @@ def connect_case(proxy: tuple[str, int], case: dict) -> dict:
     out: dict = {"status": None, "after": "", "first": ""}
     target = case["target"]
     with socket.create_connection(proxy, timeout=TIMEOUT) as sock:
+        out["src_port"] = sock.getsockname()[1]
         sock.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
         head = _read_head(sock)
         out["status"] = _status(head)
@@ -136,6 +144,8 @@ def connect_case(proxy: tuple[str, int], case: dict) -> dict:
             out["after"] = "refused"
             return out
         payload = case.get("payload", "hello")
+        if case.get("delay"):
+            time.sleep(float(case["delay"]))
         if payload == "tls":
             ctx = ssl.create_default_context()
             try:
@@ -201,7 +211,35 @@ def dns_case(case: dict) -> dict:
         return {"result": "failed", "error": str(exc)[:120]}
 
 
+def dns_query(server: str, name: str, port: int = 53, timeout: float = 4.0) -> list[str]:
+    """The A records `server` answers for `name`, by one UDP query (no cache, no resolv.conf)."""
+    qid = int(time.monotonic() * 1000) & 0xFFFF
+    question = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!HH", 1, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        sock.sendto(struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + question, (server, port))
+        reply = sock.recv(4096)
+    if struct.unpack("!H", reply[:2])[0] != qid:
+        raise ValueError("a reply to another query")
+    count, i = struct.unpack("!H", reply[6:8])[0], 12 + len(question)
+    found = []
+    for _ in range(count):
+        if reply[i] & 0xC0:
+            i += 2
+        else:
+            while reply[i]:
+                i += 1 + reply[i]
+            i += 1
+        rtype, _cls, _ttl, length = struct.unpack("!HHIH", reply[i:i + 10])
+        i += 10
+        if rtype == 1 and length == 4:
+            found.append(socket.inet_ntoa(reply[i:i + 4]))
+        i += length
+    return found
+
+
 def run_case(proxy: tuple[str, int], case: dict) -> dict:
+    t0 = time.time()
     try:
         if case["kind"] == "connect":
             out = connect_case(proxy, case)
@@ -215,16 +253,31 @@ def run_case(proxy: tuple[str, int], case: dict) -> dict:
             out = {"error": f"unknown kind {case['kind']!r}", "error_type": "UnknownKind"}
     except (OSError, ValueError) as exc:
         out = {"error": f"{type(exc).__name__}: {exc}"[:200], "error_type": type(exc).__name__}
-    return {"id": case["id"], **out}
+    return {"id": case["id"], **out, "t0": round(t0, 3), "t1": round(time.time(), 3)}
 
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--proxy", required=True, help="address:port of this attempt's proxy")
+    parser.add_argument("--proxy", help="address:port of this attempt's proxy")
+    parser.add_argument("--gap", type=float, default=0.0, help="seconds between cases")
+    parser.add_argument("--query", nargs="+", metavar=("SERVER", "NAME"),
+                        help="query SERVER for each NAME in turn; print the answers")
     args = parser.parse_args(argv)
+    if args.query:
+        server, names = args.query[0], args.query[1:]
+        json.dump([{"name": n, "answer": dns_query(server, n)} for n in names], sys.stdout)
+        sys.stdout.write("\n")
+        return
+    if not args.proxy:
+        parser.error("--proxy is required")
     cases = json.load(sys.stdin)
     proxy = _addr(args.proxy)
-    json.dump([run_case(proxy, case) for case in cases], sys.stdout, indent=1)
+    results = []
+    for i, case in enumerate(cases):
+        if i and args.gap:
+            time.sleep(args.gap)
+        results.append(run_case(proxy, case))
+    json.dump(results, sys.stdout, indent=1)
     sys.stdout.write("\n")
 
 
