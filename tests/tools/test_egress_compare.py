@@ -345,6 +345,10 @@ def test_a_relative_results_directory_mounts_by_absolute_path(tmp_path, monkeypa
             if x == "--network" and a[i + 1].startswith(compare.NET_A)]
     assert on_a[0] == f"{compare.NET_A}:ip={compare.ANCHOR}" and compare.ANCHOR != compare.PROXY_A, on_a
     assert all(":ip=" in x for x in on_a), on_a
+    # Each candidate's capture is removed before the proxy whose namespace it shares.
+    removed = [a[-1] for a in seen if a[:2] == ("podman", "rm")]
+    for candidate in compare.CANDIDATES:
+        assert removed.index(f"{compare.PREFIX}-capture") < removed.index(f"{compare.PREFIX}-{candidate}-a")
     sources = [a[i + 1].split(":", 1)[0] for a in seen for i, x in enumerate(a) if x == "--volume"]
     assert sources and all(src.startswith("/") for src in sources), sources
     assert (tmp_path / "rel/results/results.md").read_text() == "report"

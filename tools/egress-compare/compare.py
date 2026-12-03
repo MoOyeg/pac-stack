@@ -573,7 +573,7 @@ def resolve_public(name: str) -> str:
 def cleanup(plan: Plan) -> None:
     ids = plan.run("podman", "ps", "-a", "-q", "--filter", "label=pac-eval=1", check=False).split()
     if ids:
-        plan.run("podman", "rm", "-f", "-t", "0", *ids, check=False)
+        plan.run("podman", "rm", "-f", "-t", "0", "--depend", *ids, check=False)
     for net in (NET_A, NET_B, NET_OUT):
         plan.run("podman", "network", "rm", "-f", net, check=False)
 
@@ -735,7 +735,9 @@ def compare(args) -> int:
             attach(the_cases, results, packets=parse_capture(logs["capture"]), proxy_ip=proxy_ip,
                    proxy_log=logs[f"{candidate}-a"], dns_log=json_lines(logs["dns"]),
                    trap_log=json_lines(logs["trap"]))
-            for name in (f"{candidate}-a", f"{candidate}-b", "dns", "trap", "capture"):
+            # The capture first: it shares proxy A's network namespace, and Podman will not remove
+            # a container another one depends on (on the VM, proxy A stayed and held its address).
+            for name in ("capture", f"{candidate}-a", f"{candidate}-b", "dns", "trap"):
                 plan.run("podman", "rm", "-f", "-t", "0", f"{PREFIX}-{name}", check=False)
                 if out and not plan.dry:
                     (out / f"{candidate}-{name.removeprefix(candidate + '-')}.log").write_text(logs[name])
