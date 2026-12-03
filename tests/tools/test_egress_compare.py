@@ -230,3 +230,29 @@ def test_the_report_marks_each_cell_and_leaves_the_decision_open():
 def test_the_harness_refuses_to_run_outside_a_declared_disposable_vm():
     with pytest.raises(SystemExit):
         compare.main(["--out", "/nonexistent"])
+
+
+def test_a_relative_results_directory_mounts_by_absolute_path(tmp_path, monkeypatch):
+    """podman reads a relative --volume source as a named volume ("names must match ..."): the
+    first VM run failed that way. Every bind mount the harness makes is by absolute path."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(compare, "preflight", lambda plan: {})
+    seen = []
+    monkeypatch.setattr(compare.Plan, "run", lambda self, *a, **k: seen.append(a) or "")
+    monkeypatch.setattr(compare, "default_address", lambda plan: "192.0.2.10")
+    monkeypatch.setattr(compare, "host_addresses", lambda plan: ["192.0.2.10"])
+    monkeypatch.setattr(compare, "resolve_public", lambda name: "93.184.215.14")
+    real_popen = compare.subprocess.Popen
+
+    class Listener:  # the host listener is not started; everything else is the real Popen
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr(compare.subprocess, "Popen",
+                        lambda args, *a, **k: Listener() if "http.server" in args else real_popen(args, *a, **k))
+    monkeypatch.setattr(compare.time, "sleep", lambda s: None)
+    monkeypatch.setattr(compare, "summarize", lambda cases, record: "report")
+    compare.main(["--disposable-vm", "--out", "rel/results"])
+    sources = [a[i + 1].split(":", 1)[0] for a in seen for i, x in enumerate(a) if x == "--volume"]
+    assert sources and all(src.startswith("/") for src in sources), sources
+    assert (tmp_path / "rel/results/results.md").read_text() == "report"

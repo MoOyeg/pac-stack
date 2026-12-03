@@ -420,7 +420,7 @@ def run_cases(plan: Plan, candidate: str, the_cases: list[dict]) -> list[dict]:
 
 
 def compare(args) -> int:
-    out = Path(args.out) if args.out else None
+    out = Path(args.out).resolve() if args.out else None  # absolute: podman reads a relative -v source as a volume name
     if out:
         out.mkdir(parents=True, exist_ok=True)
     plan = Plan(args.dry_run, out)
