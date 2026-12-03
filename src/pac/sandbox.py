@@ -72,6 +72,9 @@ SECRETS_MASK = f"{SECRETS_DIR}:ro,size=4k,mode=0755"
 MOUNT_REFUSED = "pac-sandbox: refused to run the check:"
 MOUNT_GUARD = (Path(__file__).with_name("sandbox_guard.sh").read_text()
                + f'umask {CHECK_UMASK}\nmkdir -p -- "$HOME"\nexec "$@"\n')
+# The guard's name ($0): how the checkout must be mounted. GUARD_READ_ONLY (reviewers, scouts)
+# refuses to run anything unless the checkout really is read-only.
+GUARD_NAME, GUARD_READ_ONLY = "pac-sandbox", "pac-sandbox-ro"
 # The only extra `podman run` flags routes.yaml may add (tests and rootless development). An
 # allowlist: a denylist misses -v/src:/dst, --ipc=host, --privileged, --env LD_PRELOAD=...
 PODMAN_ARGS_ALLOWED = frozenset({"--userns=keep-id"})
@@ -89,6 +92,18 @@ SIZE = re.compile(r"^[0-9]+[kKmMgG]?$")
 REMOVE_TIMEOUT = 60  # seconds one `podman rm` may take
 REMOVE_ATTEMPTS = 3
 REMOVE_RETRY_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class Supervised:
+    """How one container ended (Sandbox.supervise): its exit code, its output (merged into
+    `out` unless split), and whether the timeout or a stop reason ended it."""
+    code: int
+    out: str
+    err: str = ""
+    timed_out: bool = False
+    stopped: str = ""
+    seconds: float = 0.0
 
 
 class SandboxError(RuntimeError):
@@ -241,18 +256,37 @@ class Sandbox:
     def argv(self, name: str, run_id: str, workdir: str, command: list[str]) -> list[str]:
         """`podman run` for one check. The command is positional after the image: nothing in
         it can become a flag of podman's."""
+        return self.container_argv(name, run_id, workdir, command, image=self.image, network=self.network,
+                                   env=self.check_env())
+
+    def container_argv(self, name: str, run_id: str, workdir: str, command: list[str], *, image: str,
+                       network: str, env: dict[str, str], labels: tuple[str, ...] = (), read_only: bool = False,
+                       security: tuple[str, ...] = ()) -> list[str]:
+        """`podman run` for one container of PAC's: a check (argv) or an agent attempt
+        (pac.attempt). Only the run's checkout is mounted, read-only when `read_only` (and the
+        guard then refuses to run unless it really is); `security` adds --security-opt values
+        (an attempt's SELinux type), never removes the ones here."""
+        host = self.host_path(workdir)
         args = [
             self.podman, "run", "--rm", "--name", name,
             "--label", f"{LABEL}=1", "--label", f"pac.run={run_id}",
-            "--network", self.network,
+        ]
+        for label in labels:
+            args += ["--label", label]
+        args += [
+            "--network", network,
             # Namespaces stated here, not left to containers.conf (ipcns=host would give a check
             # the host's /dev/shm, pidns=host its processes).
             "--ipc", "private", "--pid", "private", "--uts", "private", "--cgroupns", "private",
             "--read-only", "--tmpfs", f"/tmp:rw,size={self.tmp_size},mode=1777", "--tmpfs", SECRETS_MASK,
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        ]
+        for opt in security:
+            args += ["--security-opt", opt]
+        args += [
             "--umask", f"0{CHECK_UMASK}",
             "--pids-limit", str(self.pids), "--memory", self.memory,
-            "--volume", f"{self.host_path(workdir)}:{workdir}:z,nosuid,nodev", "--workdir", workdir,
+            "--volume", f"{host}:{workdir}:{'ro,' if read_only else ''}z,nosuid,nodev", "--workdir", workdir,
             # No image entrypoint before the guard; the image's /bin/sh runs it.
             "--entrypoint", "/bin/sh",
         ]
@@ -261,9 +295,9 @@ class Sandbox:
         if self.cgroup_parent:
             args += ["--cgroup-parent", self.cgroup_parent]
         args += list(self.podman_args)
-        for key, value in self.check_env().items():
+        for key, value in env.items():
             args += ["--env", f"{key}={value}"]
-        args += [self.image, "-c", MOUNT_GUARD, "pac-sandbox", workdir, self.host_path(workdir), *command]
+        args += [image, "-c", MOUNT_GUARD, GUARD_READ_ONLY if read_only else GUARD_NAME, workdir, host, *command]
         return args
 
     # ---- running -------------------------------------------------------------------------------
@@ -278,14 +312,36 @@ class Sandbox:
         self.remove_for_sure(name)  # a leftover of this check (the activity was retried): one at a time
         argv = self.argv(name, run_id, workdir, command)
         self.verify_source(workdir)  # last thing before Podman mounts it
-        tail: deque[str] = deque(maxlen=TAIL)
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+        done = self.supervise(name, argv, timeout, heartbeat)
+        if done.timed_out:
+            return CheckResult(list(command), EXIT_TIMEOUT, f"timed out after {timeout}s\n" + done.out)
+        output = done.out.strip()
+        if done.code == EXIT_PODMAN:
+            output = "the sandbox could not start (podman exit 125)\n" + output
+        elif done.code == EXIT_NOT_RUN and MOUNT_REFUSED in output:
+            log.error("check not run, its container had a mount it must not: %s", output[-300:])
+        return CheckResult(list(command), done.code, output)
+
+    def supervise(self, name: str, argv: list[str], timeout: float, heartbeat=None, *, split: bool = False,
+                  limits: tuple[int, int] = (TAIL, TAIL), stop=None) -> Supervised:
+        """Run `podman run` (argv, for the container `name`) to its end, and remove the
+        container however it ends. heartbeat(elapsed) is called every POLL_SECONDS; whatever it
+        raises (the activity's cancellation) removes the container and propagates, a failed
+        removal noted on it. stop(elapsed) -> a reason ends the container early (an attempt's
+        budget), as `timeout` does. split: stdout and stderr kept apart (an attempt's CLI output
+        is parsed), else merged; `limits` are the characters of each kept, from the end. The
+        container is removed before this returns; when that fails, SandboxError."""
+        outs = (_Tail(limits[0]), _Tail(limits[1]))
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE if split else subprocess.STDOUT, text=True, errors="replace",
                                 env=self.launcher_env(), start_new_session=True)
-        reader = threading.Thread(target=_collect, args=(proc.stdout, tail), daemon=True)
-        reader.start()
+        readers = [threading.Thread(target=_collect, args=(proc.stdout, outs[0]), daemon=True)]
+        if split:
+            readers.append(threading.Thread(target=_collect, args=(proc.stderr, outs[1]), daemon=True))
+        for reader in readers:
+            reader.start()
         started = time.monotonic()
-        timed_out = False
+        timed_out, stopped, code = False, "", None
         try:
             while True:
                 try:
@@ -297,6 +353,10 @@ class Sandbox:
                 if elapsed >= timeout:
                     timed_out = True
                     break
+                if stop is not None:
+                    stopped = stop(elapsed) or ""
+                    if stopped:
+                        break
                 if heartbeat is not None:
                     heartbeat(elapsed)
         except BaseException as exc:  # the activity's cancellation, or anything else: it is the error
@@ -306,18 +366,14 @@ class Sandbox:
                 log.error("after %s, sandbox container %s: %s", type(exc).__name__, name, cleanup)
                 exc.add_note(f"and the sandbox container {name} was not removed: {cleanup}")
             raise
-        # The check is over, one way or the other: its container goes before its result counts.
+        # It is over, one way or the other: its container goes before its result counts.
         # Raises SandboxError when it can't (the checkout may still be being written).
         self._end(name, proc)
-        reader.join(5)
-        if timed_out:
-            return CheckResult(list(command), EXIT_TIMEOUT, f"timed out after {timeout}s\n" + "".join(tail))
-        output = "".join(tail).strip()
-        if code == EXIT_PODMAN:
-            output = "the sandbox could not start (podman exit 125)\n" + output
-        elif code == EXIT_NOT_RUN and MOUNT_REFUSED in output:
-            log.error("check not run, its container had a mount it must not: %s", output[-300:])
-        return CheckResult(list(command), code, output)
+        for reader in readers:
+            reader.join(5)
+        return Supervised(code=code if code is not None else proc.returncode, out=outs[0].text(),
+                          err=outs[1].text(), timed_out=timed_out, stopped=stopped,
+                          seconds=time.monotonic() - started)
 
     def run_checks(self, run_id: str, stage: str, workdir: str, checks, timeout: int, heartbeat=None) -> list[CheckResult]:
         """Every check in turn."""
@@ -411,9 +467,26 @@ def _stop_client(proc: subprocess.Popen, grace: float) -> None:
             log.error("podman client %d did not exit after SIGKILL", proc.pid)
 
 
-def _collect(stream, tail: deque) -> None:
+class _Tail:
+    """The last `limit` characters of a stream, kept in chunks (an attempt's output can be
+    megabytes; a deque of single characters would cost far more than the text)."""
+
+    def __init__(self, limit: int):
+        self.limit, self.chunks, self.size = limit, deque(), 0
+
+    def add(self, chunk: str) -> None:
+        self.chunks.append(chunk)
+        self.size += len(chunk)
+        while self.chunks and self.size - len(self.chunks[0]) >= self.limit:
+            self.size -= len(self.chunks.popleft())
+
+    def text(self) -> str:
+        return "".join(self.chunks)[-self.limit:] if self.limit else ""
+
+
+def _collect(stream, tail: _Tail) -> None:
     try:
         for chunk in iter(lambda: stream.read(512), ""):
-            tail.extend(chunk)
+            tail.add(chunk)
     finally:
         stream.close()

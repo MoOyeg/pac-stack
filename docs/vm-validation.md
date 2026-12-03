@@ -1,12 +1,13 @@
 # Disposable-VM validation sequence
 
-The condensed, runnable version is [vm-handoff.md](vm-handoff.md).
+The Phase 1 handoff, now complete, is [vm-handoff.md](vm-handoff.md). The Phase 2 steps below have no handoff yet.
 
-Validation for the Phase 1 closeout and the Phase 2 prerequisites on branch
-`phase1-check-sandbox`. The [2026-11-30 run](vm-validation-results-2026-11-30.md)
-stopped at handoff step 3 after 16 failed host mount checks. Retry the rootless suite
-and the mount checks from a fresh VM snapshot. Continue to the remaining probes only
-after both pass. Each stage names the evidence required to close its acceptance criteria.
+Validation on a disposable VM. Stage 1, stage 2.1 and 2.6–2.9, and stage 3 closed Phase 1.
+The owner signed it off on 2026-12-01 for Codex
+([results](vm-validation-results-2026-11-30.md)). What remains here is Phase 2 evidence:
+stages 2.4–2.5 (the egress comparison) and 2.10 (attempts under root Podman). Run them from a
+fresh VM snapshot of `main`, after stage 1 passes again on that VM. Each stage names the
+evidence required to close its acceptance criteria.
 
 ## The VM
 
@@ -50,17 +51,22 @@ A run on the deployment host itself is still required to close the criterion as 
 | 2.1 | with network `none`, confirm the host can reach a test listener at the VM's non-loopback address, then dispatch the network probe through Temporal | the check sees only loopback and the same listener is unreachable |
 | 2.2 | optional connected-network investigation: use `isolated` with the acceptance flag and test the VM listener before host blocking | the documented host reachability reproduces |
 | 2.3 | optional connected-network investigation: validate any proposed deployed default-deny policy against an allowed dependency destination, a denied public destination, the host and a reachable off-host private listener | only the allowed dependency endpoint answers; return to `none` for Phase 1 |
-| 2.4 | the egress proxy candidates (dummy credentials only; discovery mode only here): Squid (peek-and-splice) and `pac.egress`, each in a container on an `--internal` network with a client container; run the cases of `tests/pac/test_pac_egress.py` as black-box checks | record which candidate meets each requirement; keep `pac.egress` only for a requirement Squid fails |
-| 2.5 | on the internal network: does `aardvark-dns` answer external names? Can the client reach the VM, `pac-stack`, or another internal network? | no external names; nothing but the proxy reachable |
+| 2.4 | the egress proxy candidates, Squid (peek-and-splice) and `pac.egress`, each on an `--internal` network with a client container. No credential is used. `sudo python3 tools/egress-compare/compare.py --disposable-vm --out results/egress-<date>`; first `--dry-run` to read the plan | `results.md` records PASS, FAIL or INCONCLUSIVE for each candidate in all 32 cases: 8 positive controls (C1–C8) and 24 requirement cases (R1–R12). Every control passes for both candidates, or the run is repeated. The report leaves the proxy decision open while Squid's DNS address validation (rebinding) is unresolved |
+| 2.5 | the same run's R11–R12 cases, each gated by a control that shows the target answers: does `aardvark-dns` answer external names on the internal network (C4: it answers an internal one)? Can the client reach the VM, `host.containers.internal`, the metadata address, another attempt's network or its proxy (C3, C6–C8: each is up)? | no external names; nothing but the attempt's own proxy reachable, and a TCP reset counts as reachable; `results.md` lists no leftovers |
 | 2.6 | dispatch the timeout and cancellation fixture workflows through Temporal | timeout returns 124, Temporal records cancellation, and both containers are gone |
 | 2.7 | kill `pac-sandbox` during a Temporal-dispatched check and wait for the worker to restart | the check activity fails with a heartbeat timeout and the restarted worker removes any leftover container |
 | 2.8 | reboot during a Temporal-dispatched check, then resume the fixture workflow worker | the check activity fails with a heartbeat timeout and its container is gone |
 | 2.9 | after stage 2: `podman ps -a`, `podman network ls`, `podman volume ls`, disk use | no probe containers, networks or volumes remain |
+| 2.10 | the attempt launcher under root Podman, after a deploy of the tested revision: `sudo PAC_DEPLOYED_ROUTES=/etc/pac-stack/pac/routes.yaml .venv/bin/python -m pytest -rA tests/pac/test_pac_attempt.py tests/pac/test_pac_attempt_integration.py tests/pac/test_pac_attempt_deployed.py tests/pac/test_pac_sandbox_integration.py --junitxml=…`, with the test image pulled (`PAC_SANDBOX_TEST_IMAGE`, default `fedora:44`) | all pass with SELinux enforcing, **none skipped** in `test_pac_attempt_deployed.py`: in the deployed shape (2001:2000, `pac-agents.slice`, the agent image, run directories as deployed) an implementer writes, and a reviewer's write is refused by the kernel for Codex (`container_engine_t`) and Claude (`container_t`) alike. Root Podman's attempt mounts pass the guard, and a read-only role on a writable checkout fails closed. A checkout the control worker does not own is never mounted. Attempts running at once see neither each other's checkout nor scratch. Timeout, cancellation and an earlier try's leftover leave no container |
 
 Closes, for the VM:
 - the offline network criterion (2.1). Repeat the probe on the deployment host.
 - the cleanup behavior (2.6–2.9).
-- evidence for choosing the Phase 2 egress proxy (2.4–2.5).
+- evidence for choosing the Phase 2 egress proxy (2.4–2.5);
+- the attempt mounts and lifecycle under root Podman (2.10), one prerequisite for running
+  `run_agent` through `pac.attempt`. Codex's own bubblewrap sandbox inside an attempt
+  container (no capabilities, `no-new-privileges`, `container_engine_t`) is not covered here:
+  it needs the agent image and a Codex login, so it waits for the account stage.
 
 ## Stage 3: a complete work-item run (once authentication is available)
 

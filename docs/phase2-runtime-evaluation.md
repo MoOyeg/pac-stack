@@ -14,11 +14,15 @@ would justify evaluating it again. Further runtime experiments use a disposable 
 development workstation. The tightened Phase 2 design follows the evidence, in
 [Phase 2 design on the Podman launcher](#phase-2-design-on-the-podman-launcher).
 
-**Phase 1 validation remains open as of 2026-11-30.** The disposable VM run stopped at
-the root Podman mount checks. The revised mount guard and Git ownership check need a
-VM rerun, followed by the offline network and Temporal cleanup probes. The deployment
-host still needs the updated mount and offline network checks. The full work-item run
-requires disposable vendor accounts. [VM results](vm-validation-results-2026-11-30.md)
+**Phase 1 was signed off on 2026-12-01** for a Codex-only scope, with the disposable VM as
+the sole validation target, and merged to `main` in PR #1. The revised mount guard passed
+46/46 host checks under root Podman with SELinux enforcing. The offline network, timeout,
+cancellation, worker-loss and reboot probes passed. [VM results](vm-validation-results-2026-11-30.md)
+Any separate deployment host still runs the mount and offline network checks before it takes work.
+
+**Phase 2, first slice (2026-12-02):** steps 1–3 of the
+[implementation sequence](#implementation-sequence) moved, without a VM.
+[Evidence](phase2-evidence-2026-12-02.md)
 
 Evidence levels in this document:
 
@@ -323,6 +327,27 @@ What is *implemented* to keep these apart:
 - **The activity interface stays the same.** `run_agent`'s parameters and result are
   unchanged, so workflow history stays replay-compatible. If a field must be added, it gets a
   default. If workflow code changes, it goes behind `workflow.patched`.
+- ***Implemented, not wired* (2026-12-02): `pac.attempt`.** `AttemptLauncher` builds the
+  attempt's container through the same `Sandbox.container_argv` and `Sandbox.supervise` as a
+  check. `AttemptSpec.from_agent_params` takes `run_agent`'s parameters unchanged, and a test
+  pins the fields of `AgentParams` and `AgentResult`. `pac.agent.outcome` classifies a CLI's
+  output on both paths. It differs from the table below in three ways, each narrower than the
+  table:
+  - **Scratch** is the container's own `/tmp` tmpfs, bounded by `tmp_size`. It is not a host
+    directory. HOME and the temp-file variables point there. No other attempt can see it, and
+    it goes with the container. The du budget still covers the checkout, and the free-space
+    floor still applies.
+  - **The prompt** stays a CLI argument, as today. It is not a mounted file.
+  - **The transcript** is the CLI's stdout and stderr, which the launcher captures and writes
+    to the run's log. The attempt has no writable transcript mount.
+
+  So an attempt's only host mount is its checkout: read-write for an implementer, read-only
+  (`:ro`) for a reviewer or scout. The guard then runs as `pac-sandbox-ro`, and it refuses to
+  start anything unless the checkout's mount really is `ro`. The network is `none`, and the
+  launcher refuses any other until attempt egress exists. The route's `CODEX_HOME` and
+  `CLAUDE_CONFIG_DIR` are dropped: they name the shared agent home, which is never mounted. A
+  leftover container from an earlier try of the same attempt is removed before the next try
+  starts.
 
 ### Mounts: inherited and required, per container
 
@@ -735,6 +760,26 @@ code is a cost to avoid if an existing proxy meets the requirements.
   - keep `pac.egress` only for a requirement Squid fails, and say which;
   - until then, `pac.egress` serves as the executable statement of the requirements, not as
     the chosen proxy.
+- **The comparison is repeatable** (*prepared 2026-12-02, not yet run*):
+  `tools/egress-compare/compare.py` runs both candidates on the VM through the same 32 cases.
+  - **Positive controls.** Eight controls (C1–C8) show that a refusal could have been
+    otherwise: the destination's answer to a forwarded handshake is visible, the second
+    allowed name is forwarded by itself, the proxy and the internal DNS answer, the host,
+    peer and proxy-B listeners are up, and the proxy's resolver returns both addresses of the
+    mixed name. A case whose control did not pass is INCONCLUSIVE, never PASS.
+  - **Strict outcomes.** A probe error passes nothing. A TCP reset on a direct connection
+    counts as a route. A name with one forbidden address among good ones (R6-mixed) is a case
+    of its own.
+  - **Squid's configuration** requires the server name to equal the CONNECT host: each
+    allowed name has its own splice rule, pairing `dstdomain` with
+    `ssl::server_name --client-requested`. It is a candidate until the VM run shows it holds.
+  - **The decision stays open** while Squid's DNS address validation is unresolved. The open
+    question is whether the address its `dst` ACL checks is always the one it connects to
+    (`SQUID_DNS_OPEN` in the harness). No black-box run with static DNS answers settles it, so
+    `results.md` reports what each candidate did and does not choose.
+
+  The harness's probe, controls and verdicts are tested against `pac.egress` on loopback
+  (`tests/tools/test_egress_compare.py`).
 
 **What can be claimed about HTTPS without decrypting it, and nothing more:**
 - the TCP connection goes to an address that an allowlisted name resolved to at connection
@@ -829,9 +874,9 @@ subject to the answer:
 | Step | Content | Depends on |
 |---|---|---|
 | 0 *(done, tested locally)* | For checks: the mount guard (destination, filesystem, source, options, propagation; builtins only; no image entrypoint) and the `/run/secrets` mask. Exposure acknowledgement in `routes.yaml` and the worker log. The non-secret `environment` schema and `CredentialRef`, resolved by Podman. The egress proxy's destination enforcement (`pac.egress`). The Temporal authorization matrix harness | — |
-| 1 | Repeat `validate-sandbox-host.sh` with the revised guard under root Podman and SELinux. Continue to the network probes after the mount checks pass | a fresh VM snapshot |
-| 2 | Attempt egress: a per-attempt internal network and proxy (Squid or `pac.egress`, chosen on the VM); allowlists discovered on the VM with dummy credentials, then enforced | step 1 |
-| 3 | Attempt launcher: attempt spec, expected mounts per role (rw/ro), the guard per attempt, scratch budget, transcript; `run_agent` through it with its interface unchanged; real-Podman tests that a reviewer cannot write and attempts cannot see each other, plus cancel, timeout and budget | steps 1–2; account mounts wait for step 5 |
+| 1 | Repeat `validate-sandbox-host.sh` with the revised guard under root Podman and SELinux. Continue to the network probes after the mount checks pass. *Done for checks on the VM (46/46, 2026-12-01). For attempts: the attempt tests under root Podman (VM stage 2.10), pending* | a fresh VM snapshot |
+| 2 | Attempt egress: a per-attempt internal network and proxy (Squid or `pac.egress`, chosen on the VM); allowlists discovered on the VM with dummy credentials, then enforced. *The comparison harness is ready (`tools/egress-compare`); its run and the choice are pending* | step 1 |
+| 3 | Attempt launcher: attempt spec, expected mounts per role (rw/ro), the guard per attempt, scratch budget, transcript; `run_agent` through it with its interface unchanged; real-Podman tests that a reviewer cannot write and attempts cannot see each other, plus cancel, timeout and budget. *Account-independent part implemented and tested locally (`pac.attempt`), not wired: `run_agent` switches after steps 1–2 pass on the VM and an attempt can reach its account's login (step 5)* | steps 1–2; account mounts wait for step 5 |
 | 4 | Temporal, if approved: B (mTLS), then C (roles, `internal-frontend`), each its own deployment, rejection tests from the matrix harness. Only after step 3, so no process that runs agent commands ever holds a Temporal credential | **the authorization decision**; step 3 |
 | 5 | Accounts: layout, login, copy migration with a dry run, leases, revocation, output gates | **the current layout (asked)** |
 | 6 | Validation of each mode with real, disposable accounts: Claude `/login` and setup-token, Codex ChatGPT, agy personal | the operator |

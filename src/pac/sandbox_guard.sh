@@ -16,7 +16,12 @@
 # privileges, and every mount must be private (no propagation from the host). Host-side
 # configuration is trusted, not checked: an OCI hook (poststart included) runs on the host and
 # could enter the container after this guard has looked.
-w=$1 h=$2
+#
+# Its name ($0) says how the checkout must be mounted: pac-sandbox (a check, an implementer)
+# as the launcher asked; pac-sandbox-ro (a reviewer, a scout: pac.attempt) read-only, or
+# nothing runs -- so a launcher that dropped :ro fails closed instead of handing out writes.
+w=$1 h=$2 ro=
+case "$0" in pac-sandbox-ro) ro=1 ;; esac
 shift 2
 refuse() { printf 'pac-sandbox: refused to run the check: %s\n' "$1" >&2; exit 126; }
 has() { case ",$opts," in *,"$1",*) return 0 ;; esac; return 1; }
@@ -91,7 +96,7 @@ while read -r _id _parent dev root mp opts rest; do
     "$w")
       case "$root" in */"$rel") ;; *) refuse "the checkout comes from $root, not from .../$rel" ;; esac
       case "$h" in *"$root") ;; *) refuse "the checkout comes from $root, not from $h" ;; esac
-      need nosuid nodev; seen_w=1 ;;
+      need nosuid nodev; [ -z "$ro" ] || need ro; seen_w=1 ;;
     *)
       refuse "unexpected mount at $mp ($fs from $root)" ;;
   esac

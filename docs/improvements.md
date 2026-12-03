@@ -7,39 +7,40 @@ allow approved repairs to continue an existing pull request.
 
 This plan began with the repository review dated 2026-11-23.
 
-**Status on 2026-12-01, branch `phase1-check-sandbox`:**
+**Status on 2026-12-02, `main`:**
 
-- **Phase 1 is complete for the scope the owner accepted on 2026-12-01.** The scope is
-  Codex-only, with the disposable VM as the sole validation target and `container_engine_t`
-  for Codex pools only. VM validation passed steps 0–6. Stage 3 passed with Codex: a whole
-  item through independent review and PR publication, scope enforcement (with a fixture
-  implementer), a check that needs the network, and restart recovery with operator
-  intervention. Tekton was disabled. [VM results](vm-validation-results-2026-11-30.md)
+- **Phase 1 is complete for the scope the owner accepted on 2026-12-01**, and merged to
+  `main` in PR #1 (`adb516e`). The scope is Codex-only, with the disposable VM as the sole
+  validation target and `container_engine_t` for Codex pools only. VM validation passed steps
+  0–6. Stage 3 passed with Codex: a whole item through independent review and PR
+  publication, scope enforcement (with a fixture implementer), a check that needs the
+  network, and restart recovery with operator intervention. Tekton was disabled.
+  [VM results](vm-validation-results-2026-11-30.md)
 - **Rollout gates:** each separate deployment host passes the mount and offline network
   checks before it takes work. A Claude route needs its own Stage 3 run before it is enabled.
   The disposable VM was destroyed on 2026-12-01 after its evidence was archived.
-- **Phase 2's runtime evaluation gate** is decided provisionally (owner review,
-  2026-11-28): PAC's Podman launcher is the Phase 2 runtime, and OpenShell v0.1.10 is not
-  selected on current evidence. The tightened design is in
-  [phase2-runtime-evaluation.md](phase2-runtime-evaluation.md). Phase 2 work so far is
-  limited to prerequisites that do not depend on the account layout (Phase 1 closeout, part
-  2). Migration waits for the current layout.
+- **Phase 2** runs on PAC's Podman launcher, the provisional runtime (owner review,
+  2026-11-28; OpenShell v0.1.10 not selected on current evidence). The design and the
+  implementation sequence are in [phase2-runtime-evaluation.md](phase2-runtime-evaluation.md).
+  The first slice (2026-12-02) added the attempt launcher's account-independent part, not yet
+  used by `run_agent`, and a repeatable Squid-versus-`pac.egress` comparison for VM stages
+  2.4–2.5. The egress comparison has not run: no VM was available. The proxy choice is
+  still open. [Slice evidence](phase2-evidence-2026-12-02.md)
 - **Phases 3–5** remain proposed.
-- Keep the branch private until the security fixes are deployed.
 
-### What blocks what, 2026-11-29
+### What blocks what, 2026-12-02
 
-Scope is frozen for review. Each open item has one blocker; none blocks everything.
+Each open item has one blocker; none blocks everything.
 
 | Open item | Blocked by | Not blocked by |
 |---|---|---|
-| Code review of the changes on this branch | nothing | — |
-| Phase 1: the deployment checks listed in [Phase 1 evidence and pending checks](#phase-1-evidence-and-pending-checks-2026-11-29) | **the VM** for most; **disposable accounts** for the full run | account *layout*, authorization |
-| Phase 2: egress proxy choice and attempt network | **the VM** (stage 2) | accounts, authorization |
-| Phase 2: Temporal access control (implementation) | **the authorization decision**, and attempts running outside the pool workers (no process that runs agent commands may hold a Temporal credential) | accounts; the VM only for acceptance |
-| Phase 2: attempt launcher, generic parts (rw/ro mounts, a guard per attempt) | nothing for local work; the VM for acceptance | accounts (except the account mount itself), authorization |
-| Phase 2: per-account storage, login, migration, credentials delivered to attempts | **the account details** | authorization |
-| Phase 2: login validation per mode | the account work, and disposable accounts | — |
+| Phase 1 rollout to a separate deployment host | that host's mount and offline network checks | accounts, authorization |
+| Phase 2: egress proxy choice and attempt network (step 2) | **a disposable VM**: `tools/egress-compare/compare.py` (stages 2.4–2.5) | accounts, authorization |
+| Phase 2: attempt mounts under root Podman (step 1 for attempts) | **a disposable VM**: the attempt tests (stage 2.10) | accounts, authorization |
+| Phase 2: `run_agent` through the attempt launcher (step 3, the switch) | steps 1–2 on the VM, and an attempt's way to its account's login (step 5) | authorization |
+| Phase 2: Temporal access control (step 4) | **the authorization decision**, and the switch above (no process that runs agent commands may hold a Temporal credential) | accounts |
+| Phase 2: per-account storage, login, migration, credentials delivered to attempts (step 5) | **the account details** | authorization |
+| Phase 2: login validation per mode (step 6) | the account work, and disposable accounts | — |
 
 ### Status sources, 2026-11-28
 

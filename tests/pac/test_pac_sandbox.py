@@ -395,7 +395,7 @@ GOOD = [  # what a check's container showed under rootless Podman 5.4 (docs/phas
 ]
 
 
-def run_guard(tmp_path, lines, secrets_files=(), mask_files=()):
+def run_guard(tmp_path, lines, secrets_files=(), mask_files=(), guard=sandbox.GUARD_NAME):
     """The guard script, reading `lines` instead of its own mount table and a stand-in
     /run/secrets: (exit code, stderr). The command it execs is `true`."""
     table = tmp_path / "mountinfo"
@@ -411,7 +411,7 @@ def run_guard(tmp_path, lines, secrets_files=(), mask_files=()):
     script = (sandbox.MOUNT_GUARD.replace("/proc/self/mountinfo", str(table))
               .replace("empty_dir /run/secrets", f'empty_dir "{secrets}"')
               .replace('empty_dir "$mp"', f'empty_dir "{mask}"'))
-    done = subprocess.run(["sh", "-c", script, "pac-sandbox", W, H, "true"], capture_output=True, text=True,
+    done = subprocess.run(["sh", "-c", script, guard, W, H, "true"], capture_output=True, text=True,
                           env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")}, timeout=10)
     return done.returncode, done.stderr
 
@@ -462,3 +462,15 @@ def test_the_guard_refuses_a_non_empty_secrets_dir_and_a_missing_checkout(tmp_pa
     assert run_guard(tmp_path, GOOD, secrets_files=[".hidden"])[1].endswith("/secrets is not empty\n")
     code, err = run_guard(tmp_path, [g for g in GOOD if W not in g])
     assert code == 126 and "is not mounted" in err
+
+
+def test_a_read_only_guard_refuses_a_checkout_it_could_write(tmp_path):
+    """A reviewer's or scout's container (pac.attempt) runs the guard as pac-sandbox-ro: its
+    checkout must be mounted ro, or nothing runs. The check's guard is unchanged."""
+    assert any(g.split()[4] == W and g.split()[5].startswith("rw,") for g in GOOD)
+    code, err = run_guard(tmp_path, GOOD, guard=sandbox.GUARD_READ_ONLY)
+    assert code == 126 and f"{W} is not mounted ro" in err, err
+    read_only = [g if g.split()[4] != W else g.replace(f"{W} rw,", f"{W} ro,", 1) for g in GOOD]
+    assert read_only != GOOD
+    assert run_guard(tmp_path, read_only, guard=sandbox.GUARD_READ_ONLY) == (0, "")
+    assert run_guard(tmp_path, read_only) == (0, "")  # a check's guard accepts either, as before

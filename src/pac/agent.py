@@ -304,19 +304,30 @@ def run(cli: str, model: str, prompt: str, workdir: str, env: dict, timeout: int
             kill_marked(budget.marker)
         raise
     left = kill_marked(budget.marker) if budget is not None else 0
-    seconds = time.monotonic() - started
+    return outcome(cli, command, stdout, stderr, proc.returncode, time.monotonic() - started,
+                   timed_out=timed_out, exceeded=exceeded, left=left, log_path=log_path)
+
+
+def outcome(cli: str, command: list[str], stdout: str, stderr: str, returncode: int, seconds: float, *,
+            timed_out: bool = False, exceeded: str = "", left: int = 0, log_path: str | None = None,
+            note: str = "") -> Result:
+    """The classified result of one finished attempt, however it ran: in this process (run)
+    or in a container of its own (pac.attempt). Writes the attempt's log when log_path is set.
+    note: the runtime's own words on why the CLI never ran (a container that could not start)."""
     if log_path:
         with open(log_path, "w") as log:
             log.write(f"$ {' '.join(command[:8])} …\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
     message = final_message(cli, stdout) or ""
-    clean = proc.returncode == 0 and bool(message) and not reported_error(cli, stdout)
-    status, detail = classify(stdout, stderr, proc.returncode, timed_out, clean)
+    clean = returncode == 0 and bool(message) and not reported_error(cli, stdout)
+    status, detail = classify(stdout, stderr, returncode, timed_out, clean)
+    if note:
+        status, detail = "error", note
     if exceeded:
         status, detail = "budget", f"stopped by the coordinator: {exceeded}"
     if left:
         detail = (detail + "; " if detail else "") + f"ended {left} process(es) the attempt left running"
     return Result(status=status, message=message, detail=readable_detail(status, detail, message),
-                  returncode=proc.returncode, seconds=seconds, usage=usage_of(cli, stdout),
+                  returncode=returncode, seconds=seconds, usage=usage_of(cli, stdout),
                   reset_in_seconds=quota_reset(status, message, stdout, stderr))
 
 

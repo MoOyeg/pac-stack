@@ -316,3 +316,32 @@ async def handle(policy: Policy, reader: asyncio.StreamReader, writer: asyncio.S
 async def serve(policy: Policy, host: str, port: int, connect=asyncio.open_connection) -> asyncio.Server:
     proxy = Proxy(policy, connect)
     return await asyncio.start_server(proxy.handle, host, port, limit=HEADER_LIMIT)
+
+
+def main(argv=None) -> None:
+    """`python -m pac.egress`: one attempt's proxy in a container of its own, for the Squid
+    comparison on the disposable VM (tools/egress-compare). Not used by any PAC unit."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="pac.egress", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--listen", required=True, help="address:port, the attempt network's side only")
+    parser.add_argument("--attempt", required=True)
+    parser.add_argument("--allow", action="append", default=[], help="an allowed name (repeat)")
+    parser.add_argument("--host-address", action="append", default=[], help="an address of this host (repeat)")
+    args = parser.parse_args(argv)
+    host, _, port = args.listen.rpartition(":")
+    policy = Policy(args.attempt, frozenset(n.lower().rstrip(".") for n in args.allow),
+                    host_addresses=frozenset(args.host_address))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+
+    async def run() -> None:
+        server = await serve(policy, host.strip("[]"), int(port))
+        log.info("attempt %s: listening on %s, allow %s", policy.attempt, args.listen, sorted(policy.allow))
+        async with server:
+            await server.serve_forever()
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()
