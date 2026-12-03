@@ -295,7 +295,7 @@ def squid_conf(listen: str, names: list[str], host_addresses: list[str]) -> str:
         "cache deny all", "cache_mem 8 MB", "shutdown_lifetime 1 seconds", "pid_filename none",
         "logformat pac %ts.%03tu %>a %rm %ru %>Hs %Ss sni=%ssl::>sni dst=%<a",
         "access_log stdio:/dev/stdout pac", "cache_log stdio:/dev/stderr",
-        "hosts_file /etc/hosts", "via off", "forwarded_for delete",
+        "hosts_file /etc/hosts", "include /run/pac-eval/dns.conf", "via off", "forwarded_for delete",
         "acl CONNECT method CONNECT", "acl tls_port port 443",
         "acl ip_literal dstdom_regex -n ^[0-9.]+$ ^\\[?[0-9a-fA-F:]+\\]?$",
         "acl allowed_names dstdomain -n " + " ".join(names),
@@ -326,6 +326,12 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
   -subj /CN=pac-eval-peek-only -addext basicConstraints=critical,CA:FALSE \\
   -keyout /run/pac-eval/peek.pem -out /run/pac-eval/cert.pem 2>/dev/null
 cat /run/pac-eval/cert.pem >> /run/pac-eval/peek.pem
+# Squid's own resolver asks every nameserver in resolv.conf, the attempt network's first; that
+# one (aardvark-dns on an --internal network) answers no external name, and each lookup waits
+# out a retransmit. Only the outbound network's nameservers, as glibc's fallback reaches them.
+ns=$(awk '$1 == "nameserver" && $2 !~ /^10[.]231[.]/ {printf " %s", $2}' /etc/resolv.conf)
+[ -n "$ns" ] || { echo "no outbound nameserver in /etc/resolv.conf" >&2; exit 1; }
+echo "dns_nameservers$ns" > /run/pac-eval/dns.conf
 chown -R squid /run/pac-eval
 squid -k parse -f /etc/squid/pac-eval.conf
 exec squid -N -d 1 -f /etc/squid/pac-eval.conf

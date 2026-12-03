@@ -335,3 +335,16 @@ def test_a_relative_results_directory_mounts_by_absolute_path(tmp_path, monkeypa
     sources = [a[i + 1].split(":", 1)[0] for a in seen for i, x in enumerate(a) if x == "--volume"]
     assert sources and all(src.startswith("/") for src in sources), sources
     assert (tmp_path / "rel/results/results.md").read_text() == "report"
+
+
+def test_squid_asks_only_the_outbound_networks_resolver():
+    """The attempt network's aardvark-dns answers no external name (R12); Squid's own resolver
+    waited out a retransmit on it for every lookup and the VM run's allowed handshakes timed out."""
+    assert "include /run/pac-eval/dns.conf" in compare.squid_conf("10.231.1.2:3128", ["example.com"], []).splitlines()
+    assert all(net.startswith("10.231.") for net in (compare.SUBNET_A, compare.SUBNET_B))
+    script = compare.SQUID_START.split("chown", 1)[0]
+    import subprocess
+    resolv = "search dns.podman\nnameserver 10.231.1.1\nnameserver 10.89.2.1\n"
+    awk = script.split("ns=$(", 1)[1].split(" /etc/resolv.conf)", 1)[0]
+    got = subprocess.run(["sh", "-c", awk], input=resolv, capture_output=True, text=True, check=True).stdout
+    assert got == " 10.89.2.1"
