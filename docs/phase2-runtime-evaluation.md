@@ -679,8 +679,9 @@ Dependencies come from the checkout or the image.
 
 **Attempts: one proxy per attempt, on a network of its own.**
 - **Topology.** For each attempt the launcher creates and removes, together:
-  - an **internal** Podman network, `pac-att-<attempt>` (`--internal`, `isolate=strict`: no
-    gateway, no NAT, no route to any other network);
+  - an **internal** Podman network, `pac-att-<attempt>` (`--internal`, `isolate=strict`,
+    `--disable-dns`: no gateway, no NAT, no DNS, no route to any other network), its bridge
+    named `pac-at-<8 hex>` so the deployed host block drops everything it sends to the host;
   - the attempt's container, on that network only;
   - one proxy container for that attempt, on that network and on the outbound network.
 - **Why one proxy per attempt rather than a shared one.**
@@ -688,12 +689,19 @@ Dependencies come from the checkout or the image.
   - Each proxy holds only its own attempt's allowlist, and its log is that attempt's.
   - Removing the attempt removes its whole path out.
   - The cost is one more short-lived container and network per attempt. Cleanup follows the
-    same confirmed-removal rules as check containers, and the network is reaped at start
-    like the containers.
+    same confirmed-removal rules as check containers. An earlier try's network and proxy are
+    removed before the next try; reaping them when a worker starts is still to do.
 - **Proxy configuration.** Fixed at start from the launcher's `routes.yaml`: the attempt ID,
   its CLI's name allowlist, and the host's own addresses. Nothing in the attempt can change it.
-- **Attempt environment.** `HTTPS_PROXY` points at its proxy. Without the proxy there is no
-  route at all, so a client that ignores the variable simply fails.
+- **Attempt environment.** `HTTPS_PROXY` holds its proxy's numeric address. Without the proxy
+  there is no route at all, so a client that ignores the variable simply fails.
+- **DNS is the proxy's only** (owner's decision, 2026-12-04). The attempt resolves nothing; it
+  sends names in `CONNECT`, and the proxy resolves and vets them. A DNS answer reaching the
+  attempt from its network or any resolver is a failure. A host-side DNS exception was tried
+  and dropped: firewalld rejects DNS from internal networks whatever another table accepts
+  (VM stage 2.12).
+- **Implemented:** `pac.attempt_egress`, off unless `routes.yaml` sets
+  `sandbox.attempt_egress`. *VM stage 2.12 passed at `da9e58d`.*
 
 **Connection-time destination enforcement.** This is the requirement. `pac.egress` is one
 implementation of it, *tested locally* and not deployed in any container. For each
@@ -829,7 +837,7 @@ The allowed provider remains a channel for anything the attempt sends it.
 
 **Login and CLI compatibility: unverified.** For each CLI the following is untested:
 - whether it sends all of its traffic through `HTTPS_PROXY`, login and token refresh included;
-- whether it works with no direct DNS;
+- whether it works with no direct DNS (the attempt has none: VM stage 2.12);
 - whether its refresh endpoint is on the allowlist above.
 
 Until each is shown on the VM, with real disposable accounts, an attempt that cannot reach its
@@ -841,7 +849,8 @@ also unverified.
 - from an attempt container, the host's listeners, Temporal, the stack network, the metadata
   address, another attempt and its proxy, and a name off the allowlist all fail;
 - an allowlisted name works;
-- whether `aardvark-dns` answers external names on an internal network.
+- whether `aardvark-dns` answers external names on an internal network (it did not;
+  attempt networks now have no DNS at all).
 
 Until then this policy is a design with a locally tested enforcement core, not isolation. The
 plain `isolated` network stays an acknowledged exposure.
@@ -886,7 +895,7 @@ subject to the answer:
 |---|---|---|
 | 0 *(done, tested locally)* | For checks: the mount guard (destination, filesystem, source, options, propagation; builtins only; no image entrypoint) and the `/run/secrets` mask. Exposure acknowledgement in `routes.yaml` and the worker log. The non-secret `environment` schema and `CredentialRef`, resolved by Podman. The egress proxy's destination enforcement (`pac.egress`). The Temporal authorization matrix harness | — |
 | 1 | Repeat `validate-sandbox-host.sh` with the revised guard under root Podman and SELinux. Continue to the network probes after the mount checks pass. *Done for checks on the VM (46/46, 2026-12-01). For attempts: the attempt tests under root Podman passed (VM stage 2.10, 41/41 at `762a22c`, 2026-12-03), after a guard fix for Codex's `container_engine_t`* | a fresh VM snapshot |
-| 2 | Attempt egress: a per-attempt internal network and `pac.egress` proxy, with allowlists discovered on the VM with dummy credentials and then enforced. The deployer installs `pac-attempt-hostblock.service`, which applies the host input policy at boot for the reserved `pac-at-*` bridge names. Deployed routes require the host-side launcher to verify the live policy before each launch. *Deployed and verified on the VM at `53c1bb1` (stage 2.11, 2026-12-04): the policy survives a reboot alongside nftables and firewalld, tampering fails the check, and a deployed launch is refused without it.* Next: wire the per-attempt network and proxy. The launcher registers each attempt's bridge and gateway in `dns_gateways` and removes them at teardown, and the preflight verifies that pair | step 1 |
+| 2 | Attempt egress: a per-attempt internal network and `pac.egress` proxy, with allowlists discovered on the VM with dummy credentials and then enforced. The deployer installs `pac-attempt-hostblock.service`, which applies the host input policy at boot for the reserved `pac-at-*` bridge names. Deployed routes require the host-side launcher to verify the live policy before each launch. *Deployed and verified on the VM at `53c1bb1` (stage 2.11, 2026-12-04): the policy survives a reboot alongside nftables and firewalld, tampering fails the check, and a deployed launch is refused without it. The per-attempt network and proxy (`pac.attempt_egress`, proxy-only DNS, no DNS exception in the block) passed VM stage 2.12 at `da9e58d`.* Next: the deployer's outbound network and egress settings, reaping at worker start, allowlists, and each real CLI's login and refresh through the proxy | step 1 |
 | 3 | Attempt launcher: attempt spec, expected mounts per role (rw/ro), the guard per attempt, scratch budget, transcript; `run_agent` through it with its interface unchanged; real-Podman tests that a reviewer cannot write and attempts cannot see each other, plus cancel, timeout and budget. *Account-independent part implemented and tested locally (`pac.attempt`), not wired: `run_agent` switches after steps 1–2 pass on the VM and an attempt can reach its account's login (step 5)* | steps 1–2; account mounts wait for step 5 |
 | 4 | Temporal, if approved: B (mTLS), then C (roles, `internal-frontend`), each its own deployment, rejection tests from the matrix harness. Only after step 3, so no process that runs agent commands ever holds a Temporal credential | **the authorization decision**; step 3 |
 | 5 | Accounts: layout, login, copy migration with a dry run, leases, revocation, output gates | **the current layout (asked)** |

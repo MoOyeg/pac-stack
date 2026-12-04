@@ -27,6 +27,9 @@ The branch is `phase2-attempt-launcher`, from `main` at `adb516e`. The VM ran th
 | `8fd79f6` | `pac.hostblock`; the DNS fixture, trap and capture; R13; R11-link-local (`a5ea43e`, `19ce39f`, `8fd79f6`) | egress runs E (no block) and F (`--host-block`) |
 | **`8cf6b50`** | pac.egress resolves through the fixture; R10-split-mismatch | **egress run G (`--host-block`), the reported comparison** |
 | **`53c1bb1`** | the deployed host block: `pac-attempt-hostblock.service` and the launcher's preflight | **stage 2.11: deploy, tamper checks, reboot, stage 2.10 again** |
+| `30791d2` | `pac.attempt_egress`: a per-attempt network and proxy, with DNS to the gateway registered | stage 2.12, first run (DNS rejected by firewalld, below) |
+| `9ce56ea` | proxy-only DNS: attempt networks without DNS; the host block's DNS exception removed | deploy; stage 2.12 (no gateway, below) |
+| **`da9e58d`** | no gateway without DNS; the VM test probes the host's link-local address | **stage 2.12 (passed); stage 2.10 again** |
 
 Each harness run writes `git rev-parse HEAD` into its `results.json`.
 
@@ -40,6 +43,7 @@ Each harness run writes `git rev-parse HEAD` into its `results.json`.
 | 2.5 attempt network | aardvark-dns answers no external name; nothing outside the attempt's network is routed. **Without a block, the host answers an attempt at the gateway address, at `host.containers.internal` and at the bridge's IPv6 link-local address**, for both candidates (runs D, E). **With `pac.hostblock` all three fail and every control and R1 still pass** (runs F, G) |
 | 2.10 attempt launcher under root Podman | **passed at `762a22c`: 41 passed, 0 failed.** None of `test_pac_attempt_deployed.py` skipped. Two skips, both in `test_pac_sandbox_integration.py` and both environmental (below). It found a real guard defect first, fixed in `55bd0f9` |
 | 2.11 the deployed host block (`53c1bb1`) | **passed**: deploy `failed=0`, the deployer's own check passed; altering or deleting the table fails the check; after a reboot nftables, firewalld and the host block are active, the table is in place, `dns_gateways` is empty and the check passes; stage 2.10 again **44 passed, 0 failed**; with the table deleted, a deployed launch is refused before any container is created |
+| 2.12 networked attempt (`da9e58d`) | **passed** under root Podman with firewalld and nftables active: through its own proxy the allowlisted name returns 200 and a name off the list gets 403; a direct connection, the host's link-local address on the bridge (dropped by the host block) and `host.containers.internal` fail, and the host listener logged no request; UDP and TCP DNS to the container's resolver and to public resolvers get no answer; the proxy and network are gone afterwards. Stage 2.10 with the egress unit tests: 75 passed, 0 failed |
 | flake check | `test_pac_route_dispatch.py`: 1 failure in 3 at `762a22c` and 1 in 3 at `adb516e`, different tests, each `RPCError: Timeout expired`. Pre-existing, unrelated to this slice |
 
 ## Stage 1 at `b4deb64`
@@ -393,22 +397,81 @@ and no packet reached the drop rule here. That was shown in the harness runs F a
 ignored `results/` directory): the deploy log, the pre-reboot, tamper, post-reboot and gate
 records, and the stage 2.10 log and JUnit XML.
 
-### Required when attempts get networks
+## Stage 2.12: a networked attempt (`pac.attempt_egress`)
 
-The launcher, on the Podman host, will:
-- create each attempt's bridge with a name under `BRIDGE_PREFIX` (`pac-at-`);
-- inspect the network Podman actually created for its bridge name and IPv4 gateway;
-- add that bridge and gateway pair to `dns_gateways` before the launch, and remove it at
-  teardown;
-- in the launch preflight, verify that exact pair is in the set as well as the table.
+Run 2026-12-04 on the same VM, after stage 2.11, with `nftables`, `firewalld` and the host
+block active. `tests/pac/test_pac_attempt_egress_integration.py`, as root with
+`PAC_EGRESS_VM=1`. The attempt runs in the pac image, for its `curl` and Python. Its allowlist
+is `example.com`.
 
-Registration happens as each network is provisioned, so the boot service always starts with
-an empty set.
+### First design: DNS to the attempt's gateway (`30791d2`)
+
+The launcher registered each attempt's bridge and gateway in a `dns_gateways` set, and the
+host block accepted DNS to that pair. Everything else passed, but the attempt could not
+resolve even its own proxy's name. The reason:
+- an `accept` in one nftables base chain does not stop a `reject` in another;
+- firewalld's input chain rejects (`icmpx admin-prohibited`) what no zone allows;
+- netavark adds only non-internal subnets to firewalld's `trusted` zone (the stack's
+  `10.89.0.0/24` is there).
+
+The registration did work: unregistered, the same lookup timed out after 41 s with 8 packets
+dropped by the host block; registered, firewalld rejected it within a second.
+
+### Decision: proxy-only DNS (`9ce56ea`)
+
+The owner chose proxy-only DNS:
+- attempt networks are created with `--disable-dns`, and refused unless Podman reports DNS
+  off;
+- the attempt gets its proxy's numeric address in `HTTPS_PROXY`, and `pac.egress` resolves
+  and vets every destination;
+- the host block has no DNS exception. Its `dns_gateways` set and the registration are gone,
+  and the deployer replaced the table on redeploy (`ok=126 changed=11 failed=0`, the check
+  passed);
+- the launch preflight inspects the network again and checks that the live block covers its
+  actual bridge.
+
+A failing internal lookup is acceptable. An answer from the gateway or from any resolver is a
+failure.
+
+**Podman gives an internal network without DNS no gateway** (`9ce56ea`'s check refused it).
+The host then holds no IPv4 address on the attempt's bridge, only its IPv6 link-local one.
+`afcfb8d` accepts that, and the proxy takes the subnet's first address. The container's
+`resolv.conf` names the host's upstream resolver (`192.168.122.1`), and
+`host.containers.internal` names the host's main address: the attempt has no route to either.
+
+### Result at `da9e58d`
+
+| From the attempt | Result |
+|---|---|
+| `https://example.com` through `HTTPS_PROXY` | 200 |
+| `https://example.org` (off the list) through the proxy | 403 from the proxy (curl 56) |
+| `https://1.1.1.1` directly | no route (curl 7) |
+| the host's link-local address on the bridge, port 18491 | **dropped by the host block** (curl 28) |
+| `host.containers.internal:18491` | no route (curl 7); **the host listener logged no request** |
+| `getent ahostsv4 example.com` | no answer |
+| DNS over UDP and TCP to `192.168.122.1`, `1.1.1.1`, `8.8.8.8` | `Network is unreachable` for all six |
+
+- While the attempt ran, its network was the checked one (bridge `pac-at-…`, DNS off) and its
+  proxy was up. The host block's drop counter rose.
+- Afterwards no `pac-att-*` network, proxy or attempt container remained.
+- Stage 2.10's suite with the egress unit tests: 75 passed, 2 environmental skips, 0 failed.
+
+Two harness fixes on the way, neither in the launcher:
+- **`64789fc`.** A zone ID in a URL is `%25eth0`.
+- **`da9e58d`.** The link-local probe waits until the container's own link-local address is
+  no longer tentative. During duplicate address detection a connection fails at once, before
+  it reaches the host.
+
+**Evidence:** `results/pac-vm-evidence-20261204T033752Z.tgz` (sha256 `22fd9b20…a7b0`): the
+deploy log, each integration run, and the stage 2.10 log and JUnit XML.
 
 ## Not covered here
 
-- The per-attempt network and `pac.egress` proxy wiring, with the bridge and gateway
-  registration above.
+- **Deploying attempt egress.** The deployer neither creates the outbound network nor sets
+  `sandbox.attempt_egress`, and no allowlist is confirmed. Leftover attempt networks are
+  removed per attempt before the next try, not yet reaped when a worker starts.
+- **The real CLIs through the proxy.** Login and credential refresh by each CLI through
+  `pac.egress` are untested (no real or disposable account on the VM).
 - A Squid configuration that refuses a ClientHello without SNI (R8). The owner chose
   `pac.egress` without testing one.
 - `run_agent` is **unchanged**. It still runs the CLI in the agent worker; the attempt launcher
