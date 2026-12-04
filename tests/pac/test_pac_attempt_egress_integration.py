@@ -169,8 +169,8 @@ def check_networked_attempt(config, runs, tmp_path, host_listener):
     provision = egress.provision
     seen = {}
 
-    def provision_and_tell(container, run_id, cli):
-        path = provision(container, run_id, cli)
+    def provision_and_tell(container, run_id, cli, labels=()):
+        path = provision(container, run_id, cli, labels=labels)
         seen["path"] = path
         addrs = json.loads(subprocess.run(["ip", "-j", "-6", "addr", "show", "dev", path.bridge], capture_output=True,
                                           text=True, check=True).stdout)
