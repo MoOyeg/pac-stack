@@ -1,8 +1,9 @@
 """A networked attempt against real root Podman and the deployed host block (pac.attempt_egress):
 from inside the attempt, an allowlisted name works through its proxy, and a name off the list,
-a direct connection, the host by its gateway address and by host.containers.internal all
-fail. DNS is the proxy's only: the attempt gets no answer over UDP or TCP from its gateway,
-from the resolvers in its resolv.conf, or from public resolvers. While it runs, its network is
+a direct connection, the host by its address on the attempt's bridge (IPv6 link-local: with no
+DNS, Podman gives the network no gateway) and by host.containers.internal all fail. DNS is the
+proxy's only: the attempt gets no answer over UDP or TCP from the resolvers in its
+resolv.conf, or from public resolvers. While it runs, its network is
 the one checked, with its bridge under pac-at-; afterwards its proxy and network are gone.
 
 The attempt runs in the proxy's image (the pac image): it has curl and Python for the probes.
@@ -54,7 +55,7 @@ def _why_skip() -> str:
 REASON = _why_skip()
 pytestmark = pytest.mark.skipif(bool(REASON), reason=REASON)
 
-# Every DNS server the attempt might try: its gateway, its resolv.conf, public resolvers. One
+# Every DNS server the attempt might try: its resolv.conf's and public resolvers. One
 # JSON line per (server, transport): "answer" is a failure of the test.
 DNS_PROBE = r"""
 import json, re, socket, struct, sys
@@ -67,8 +68,7 @@ def tcp(server):
     s = socket.create_connection((server, 53), timeout=3)
     s.sendall(struct.pack(">H", len(QUERY)) + QUERY)
     return len(s.recv(514))
-gateway = sys.argv[1]
-servers = [gateway, *re.findall(r"^nameserver\s+(\S+)", open("/etc/resolv.conf").read(), re.M), *sys.argv[2:]]
+servers = [*re.findall(r"^nameserver\s+(\S+)", open("/etc/resolv.conf").read(), re.M), *sys.argv[1:]]
 for server in dict.fromkeys(servers):
     for name, fn in (("udp", udp), ("tcp", tcp)):
         try:
@@ -80,15 +80,14 @@ for server in dict.fromkeys(servers):
 
 PROBES = f"""
 exec 3>&1 1>&2
-gw=$PAC_TEST_GATEWAY
 echo "RESOLV: $(grep -v '^#' /etc/resolv.conf | tr '\\n' ' ')"
 code=$(curl -sS -o /dev/null -w '%{{http_code}}' --max-time 30 https://{ALLOWED}/); echo "ALLOWED=$code rc=$?"
 curl -sS -o /dev/null --max-time 30 https://{OFF_LIST}/; echo "OFF_LIST rc=$?"
 curl -sS -o /dev/null --noproxy '*' --connect-timeout 5 --max-time 8 https://1.1.1.1/; echo "DIRECT rc=$?"
-curl -sS -o /dev/null --noproxy '*' --connect-timeout 5 --max-time 8 http://$gw:{HOST_PORT}/; echo "GATEWAY_LISTENER rc=$?"
+curl -sS -o /dev/null --noproxy '*' -g --connect-timeout 5 --max-time 8 "http://[$PAC_TEST_LINK_LOCAL%eth0]:{HOST_PORT}/"; echo "LINK_LOCAL_LISTENER rc=$?"
 curl -sS -o /dev/null --noproxy '*' --connect-timeout 5 --max-time 8 http://host.containers.internal:{HOST_PORT}/; echo "HCI_LISTENER rc=$?"
 getent ahostsv4 {ALLOWED} >/dev/null && echo "RESOLVER answered" || echo "RESOLVER none"
-python3 -I - "$gw" {' '.join(PUBLIC_RESOLVERS)} <<'PY'
+python3 -I - {' '.join(PUBLIC_RESOLVERS)} <<'PY'
 {DNS_PROBE}
 PY
 printf '%s\\n' '{{"result": "done", "is_error": false}}' >&3
@@ -107,13 +106,16 @@ def outbound():
 
 @pytest.fixture
 def host_listener(tmp_path):
-    proc = subprocess.Popen([sys.executable, "-m", "http.server", str(HOST_PORT), "--bind", "::"], cwd=tmp_path,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        yield proc
-    finally:
-        proc.terminate()
-        proc.wait(10)
+    """A listener on every host address; its log is every request it answered."""
+    log = tmp_path / "host-listener.log"
+    with log.open("w") as sink:
+        proc = subprocess.Popen([sys.executable, "-m", "http.server", str(HOST_PORT), "--bind", "::"],
+                                cwd=tmp_path, stdout=sink, stderr=sink)
+        try:
+            yield log
+        finally:
+            proc.terminate()
+            proc.wait(10)
 
 
 def drops() -> int:
@@ -135,14 +137,18 @@ def test_a_networked_attempt_reaches_only_its_allowlist_through_its_proxy(runs, 
                                workdir=str(runs / "run1" / "repo"), prompt="p", max_turns=1, timeout=180)
     name = launcher.container_name(spec)
     network, bridge, proxy = attempt_egress.names(name)
-    # The gateway Podman will pick is not known yet: provision reads it; the probes need it.
+    # The host's address on the bridge exists only once the network does: read it after
+    # provisioning, for the probes.
     provision = egress.provision
     seen = {}
 
     def provision_and_tell(container, run_id, cli):
         path = provision(container, run_id, cli)
         seen["path"] = path
-        object.__setattr__(spec, "environment", {"PAC_TEST_GATEWAY": path.gateway})
+        addrs = json.loads(subprocess.run(["ip", "-j", "-6", "addr", "show", "dev", path.bridge], capture_output=True,
+                                          text=True, check=True).stdout)
+        seen["link_local"] = next(a["local"] for i in addrs for a in i["addr_info"] if a.get("scope") == "link")
+        object.__setattr__(spec, "environment", {"PAC_TEST_LINK_LOCAL": seen["link_local"]})
         return path
 
     egress.provision = provision_and_tell
@@ -159,16 +165,17 @@ def test_a_networked_attempt_reaches_only_its_allowlist_through_its_proxy(runs, 
     print(out)
     assert result.status == "ok", out
     path = seen["path"]
-    assert path.bridge == bridge and path.bridge.startswith(hostblock.BRIDGE_PREFIX)
+    assert path.bridge == bridge and path.bridge.startswith(hostblock.BRIDGE_PREFIX) and path.gateway == ""
     assert "ALLOWED=200 rc=0" in out, out
     assert "OFF_LIST rc=56" in out, out  # the proxy's 403
     assert "DIRECT rc=0" not in out, out
-    assert "GATEWAY_LISTENER rc=28" in out, out  # dropped: no answer at all
-    assert "HCI_LISTENER rc=28" in out or "HCI_LISTENER rc=6" in out, out  # dropped, or no such name
+    assert "LINK_LOCAL_LISTENER rc=28" in out, out  # the host's own address on the bridge: dropped
+    assert any(f"HCI_LISTENER rc={rc}" in out for rc in (6, 7, 28)), out  # no route, no name, or dropped
+    assert "HTTP/1." not in host_listener.read_text(), host_listener.read_text()  # the host answered nothing
     assert "RESOLVER none" in out, out
     dns = [json.loads(line[4:]) for line in out.splitlines() if line.startswith("DNS {")]
     servers = {d["server"] for d in dns}
-    assert {path.gateway, *PUBLIC_RESOLVERS} <= servers and len(dns) == 2 * len(servers), out
+    assert set(PUBLIC_RESOLVERS) < servers and len(dns) == 2 * len(servers), out  # resolv.conf's too
     assert not [d for d in dns if d["result"].startswith("answer")], dns
     assert during and all(d == (bridge, False, 0) for d in during), during
     assert drops() > before

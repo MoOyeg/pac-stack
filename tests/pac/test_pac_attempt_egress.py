@@ -44,7 +44,9 @@ if args[:2] == ["network", "create"]:
     state["networks"][name] = {"name": name, "driver": "bridge", "network_interface": flag("--interface-name")[0],
                                "internal": "--internal" in args, "options": opts, "ipv6_enabled": False,
                                "dns_enabled": "--disable-dns" not in args,
-                               "subnets": [{"subnet": "10.89.7.0/24", "gateway": "10.89.7.1"}]}
+                               # As Podman does: no gateway for an internal network without DNS.
+                               "subnets": [{"subnet": "10.89.7.0/24"} if "--disable-dns" in args
+                                           else {"subnet": "10.89.7.0/24", "gateway": "10.89.7.1"}]}
     extra = over("net_override.json")
     if extra:
         state["networks"][name].update(json.loads(extra))
@@ -74,7 +76,7 @@ if args[:2] == ["run", "-d"]:
         sys.exit(125)
     state["containers"].append(flag("--name")[0]); save(); sys.exit(0)
 if args[0] == "logs":
-    print("" if over("proxy_silent") is not None else "attempt x: listening on 10.89.7.2:3128"); sys.exit(0)
+    print("" if over("proxy_silent") is not None else "attempt x: listening on 10.89.7.1:3128"); sys.exit(0)
 if args[:2] == ["container", "inspect"]:
     print("true" if args[-1] in state["containers"] else "false"); sys.exit(0)
 if args[:2] == ["container", "exists"]:
@@ -160,7 +162,7 @@ def test_names_are_deterministic_and_the_bridge_is_under_the_host_blocks_prefix(
 def test_provision_makes_a_network_without_dns_and_starts_the_proxy(egress, home, nft):
     path = egress.provision("pac-attempt-abc123-implement", "abc123", "codex")
     net, bridge, proxy = attempt_egress.names("pac-attempt-abc123-implement")
-    assert (path.network, path.bridge, path.gateway, path.proxy_address) == (net, bridge, "10.89.7.1", "10.89.7.2")
+    assert (path.network, path.bridge, path.gateway, path.proxy_address) == (net, bridge, "", "10.89.7.1")
     create = next(c for c in podman_calls(home) if c[:2] == ["network", "create"])
     assert create[-1] == net and "--internal" in create and ["-o", "isolate=strict"] == create[3:5]
     assert "--disable-dns" in create and create[create.index("--interface-name") + 1] == bridge
@@ -168,18 +170,27 @@ def test_provision_makes_a_network_without_dns_and_starts_the_proxy(egress, home
     run = next(c for c in podman_calls(home) if c[:2] == ["run", "-d"])
     flags = run[: run.index("stub-proxy-image")]
     pairs = [flags[i: i + 2] for i in range(len(flags) - 1)]
-    for flag in (["--network", f"{net}:ip=10.89.7.2"], ["--network", OUTBOUND], ["--cap-drop", "ALL"],
+    for flag in (["--network", f"{net}:ip=10.89.7.1"], ["--network", OUTBOUND], ["--cap-drop", "ALL"],
                  ["--user", "65534:65534"], ["--security-opt", "no-new-privileges"],
                  ["--cgroup-parent", "pac-agents.slice"], ["--entrypoint", "python3"], ["--name", proxy]):
         assert flag in pairs, flag
     assert "--read-only" in flags
     command = run[run.index("stub-proxy-image") + 1:]
-    assert command[:5] == ["-I", attempt_egress.PROXY_SCRIPT, "--listen", "10.89.7.2:3128", "--attempt"]
+    assert command[:5] == ["-I", attempt_egress.PROXY_SCRIPT, "--listen", "10.89.7.1:3128", "--attempt"]
     allowed = [command[i + 1] for i, a in enumerate(command) if a == "--allow"]
     hosts = [command[i + 1] for i, a in enumerate(command) if a == "--host-address"]
     assert allowed == ["api.openai.com", "chatgpt.com"] and hosts == ["192.0.2.10", "::1"]
     # A numeric proxy address: the attempt needs no DNS to find it.
-    assert path.environment()["HTTPS_PROXY"] == "http://10.89.7.2:3128"
+    assert path.environment()["HTTPS_PROXY"] == "http://10.89.7.1:3128"
+
+
+def test_a_gateway_podman_does_report_is_kept_off_the_proxys_address():
+    info = {"name": "n", "driver": "bridge", "network_interface": "pac-at-1", "internal": True,
+            "options": {"isolate": "strict"}, "dns_enabled": False,
+            "subnets": [{"subnet": "10.89.7.0/24", "gateway": "10.89.7.1"}]}
+    assert attempt_egress.checked_network(info, "n", "pac-at-1") == ("10.89.7.0/24", "10.89.7.1")
+    assert attempt_egress.proxy_address("10.89.7.0/24", "10.89.7.1") == "10.89.7.2"
+    assert attempt_egress.proxy_address("10.89.7.0/24", "") == "10.89.7.1"
 
 
 @pytest.mark.parametrize("override, problem", [
@@ -190,7 +201,8 @@ def test_provision_makes_a_network_without_dns_and_starts_the_proxy(egress, home
     ({"dns_enabled": None}, "DNS enabled"),  # not reported: not known to be off
     ({"ipv6_enabled": True}, "IPv6 enabled"),
     ({"subnets": []}, "0 subnets"),
-    ({"subnets": [{"subnet": "10.89.7.0/24", "gateway": "10.89.8.1"}]}, "with gateway"),
+    ({"subnets": [{"subnet": "10.89.7.0/24", "gateway": "10.89.8.1"}]}, "with gateway 10.89.8.1"),
+    ({"subnets": [{"subnet": "10.89.7.0/30"}]}, "with gateway none"),
     ({"subnets": [{"subnet": "fd00::/64", "gateway": "fd00::1"}]}, "subnet fd00::/64"),
 ])
 def test_a_network_podman_made_otherwise_is_refused_and_removed(egress, home, override, problem):
@@ -269,7 +281,7 @@ def test_a_networked_attempt_runs_on_its_own_network_with_its_proxy_and_leaves_n
     pairs = [flags[i: i + 2] for i in range(len(flags) - 1)]
     assert ["--network", net] in pairs and ["--network", "none"] not in pairs
     env = [flags[i + 1] for i, a in enumerate(flags) if a == "--env"]
-    assert "HTTPS_PROXY=http://10.89.7.2:3128" in env and "NO_PROXY=" in env
+    assert "HTTPS_PROXY=http://10.89.7.1:3128" in env and "NO_PROXY=" in env
     assert not any("elsewhere" in e or e == "NO_PROXY=*" for e in env)
     # The preflight checked the live block, then the attempt ran.
     assert nft.calls == [("-s", "-t", "-y", "list", "table", "inet", "pac_attempt_hostblock")]
@@ -280,7 +292,7 @@ def test_a_networked_attempt_runs_on_its_own_network_with_its_proxy_and_leaves_n
     ("block_gone", "host block preflight failed"),
     ({"network_interface": "podman9"}, "is not as required: bridge 'podman9'"),
     ({"dns_enabled": True}, "is not as required: DNS enabled"),
-    ({"subnets": [{"subnet": "10.89.8.0/24", "gateway": "10.89.8.1"}]}, "changed since it was provisioned"),
+    ({"subnets": [{"subnet": "10.89.8.0/24"}]}, "changed since it was provisioned"),
 ])
 def test_a_networked_attempt_is_not_started_unless_the_preflight_passes(egress, sb, workdir, home, nft, trouble, why):
     if trouble == "block_gone":

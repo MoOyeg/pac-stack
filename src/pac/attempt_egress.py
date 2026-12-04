@@ -130,7 +130,9 @@ def names(container: str) -> tuple[str, str, str]:
 
 def checked_network(info: dict, network: str, bridge: str) -> tuple[str, str]:
     """(subnet, gateway) from `podman network inspect`, or SandboxError when the network is not
-    exactly what an attempt needs."""
+    exactly what an attempt needs. The gateway is "" when there is none: Podman gives an
+    internal network without DNS no gateway, so the host holds no IPv4 address on its bridge
+    (VM, Podman 6.1.3), only its IPv6 link-local one, which the host block covers."""
     problems = []
     if info.get("name") != network:
         problems.append(f"name {info.get('name')!r}")
@@ -153,10 +155,10 @@ def checked_network(info: dict, network: str, bridge: str) -> tuple[str, str]:
     if len(subnets) == 1:
         try:
             net = ipaddress.ip_network(subnets[0].get("subnet", ""))
-            gw = ipaddress.ip_address(subnets[0].get("gateway", ""))
-            if net.version != 4 or gw not in net or net.num_addresses < 8:
-                problems.append(f"subnet {net} with gateway {gw}")
-            subnet, gateway = str(net), str(gw)
+            gw = subnets[0].get("gateway") or ""
+            if net.version != 4 or net.num_addresses < 8 or (gw and ipaddress.ip_address(gw) not in net):
+                problems.append(f"subnet {net} with gateway {gw or 'none'}")
+            subnet, gateway = str(net), str(ipaddress.ip_address(gw)) if gw else ""
         except ValueError as exc:
             problems.append(f"subnet: {exc}")
     if problems:
@@ -165,9 +167,9 @@ def checked_network(info: dict, network: str, bridge: str) -> tuple[str, str]:
 
 
 def proxy_address(subnet: str, gateway: str) -> str:
-    """The proxy's fixed address: the first host address after the gateway."""
+    """The proxy's fixed address: the subnet's first host address that is not the gateway."""
     for host in ipaddress.ip_network(subnet).hosts():
-        if str(host) != gateway and host > ipaddress.ip_address(gateway):
+        if str(host) != gateway:
             return str(host)
     raise SandboxError(f"no address for the proxy in {subnet}")
 
