@@ -30,6 +30,9 @@ The branch is `phase2-attempt-launcher`, from `main` at `adb516e`. The VM ran th
 | `30791d2` | `pac.attempt_egress`: a per-attempt network and proxy, with DNS to the gateway registered | stage 2.12, first run (DNS rejected by firewalld, below) |
 | `9ce56ea` | proxy-only DNS: attempt networks without DNS; the host block's DNS exception removed | deploy; stage 2.12 (no gateway, below) |
 | **`da9e58d`** | no gateway without DNS; the VM test probes the host's link-local address | **stage 2.12 (passed); stage 2.10 again** |
+| `98fdb69` | deployment wiring (`pac_attempt_egress`, off by default) and startup cleanup | default-off deploy; restart test; enabled deploy |
+| `fb4fd58` | the egress VM test passes the launcher's labels through | egress tests on the deployed settings; off again; stage 2.10 (failed: `Sandbox.reap`, below) |
+| **`543034c`** | `Sandbox.reap` reads `podman ps` as JSON | **redeploy (off); stage 2.10 and the restart test again: passed** |
 
 Each harness run writes `git rev-parse HEAD` into its `results.json`.
 
@@ -43,7 +46,8 @@ Each harness run writes `git rev-parse HEAD` into its `results.json`.
 | 2.5 attempt network | aardvark-dns answers no external name; nothing outside the attempt's network is routed. **Without a block, the host answers an attempt at the gateway address, at `host.containers.internal` and at the bridge's IPv6 link-local address**, for both candidates (runs D, E). **With `pac.hostblock` all three fail and every control and R1 still pass** (runs F, G) |
 | 2.10 attempt launcher under root Podman | **passed at `762a22c`: 41 passed, 0 failed.** None of `test_pac_attempt_deployed.py` skipped. Two skips, both in `test_pac_sandbox_integration.py` and both environmental (below). It found a real guard defect first, fixed in `55bd0f9` |
 | 2.11 the deployed host block (`53c1bb1`) | **passed**: deploy `failed=0`, the deployer's own check passed; altering or deleting the table fails the check; after a reboot nftables, firewalld and the host block are active, the table is in place, `dns_gateways` is empty and the check passes; stage 2.10 again **44 passed, 0 failed**; with the table deleted, a deployed launch is refused before any container is created |
-| 2.12 networked attempt (`da9e58d`) | **passed** under root Podman with firewalld and nftables active: through its own proxy the allowlisted name returns 200 and a name off the list gets 403; a direct connection, the host's link-local address on the bridge (dropped by the host block) and `host.containers.internal` fail, and the host listener logged no request; UDP and TCP DNS to the container's resolver and to public resolvers get no answer; the proxy and network are gone afterwards. Stage 2.10 with the egress unit tests: 75 passed, 0 failed |
+| 2.12 networked attempt (`da9e58d`) | **passed** under root Podman with firewalld and nftables active: through its own proxy the allowlisted name returns 200 and a name off the list gets 403; a direct connection, the host's link-local address on the bridge (dropped by the host block) and `host.containers.internal` fail, and the host listener logged no request; UDP and TCP DNS to the container's resolver and to public resolvers get no answer; the proxy and network are gone afterwards. Stage 2.10 with the egress unit tests: 75 passed, 0 failed (below: what the 75 were) |
+| 2.13 deployment wiring and startup cleanup (`543034c`) | **passed**: off by default (no `attempt_egress` in `routes.yaml`, no outbound network); enabled, the deployer makes the outbound network as required and the networked attempt passes on the deployed settings; off again, the unit and network are gone. A `pac-sandbox` restart removes exactly the abandoned attempt resources and keeps a live attempt's, a young path and anything not PAC's. Stage 2.10: 82 passed, 0 failed |
 | flake check | `test_pac_route_dispatch.py`: 1 failure in 3 at `762a22c` and 1 in 3 at `adb516e`, different tests, each `RPCError: Timeout expired`. Pre-existing, unrelated to this slice |
 
 ## Stage 1 at `b4deb64`
@@ -455,6 +459,10 @@ The host then holds no IPv4 address on the attempt's bridge, only its IPv6 link-
   proxy was up. The host block's drop counter rose.
 - Afterwards no `pac-att-*` network, proxy or attempt container remained.
 - Stage 2.10's suite with the egress unit tests: 75 passed, 2 environmental skips, 0 failed.
+  **The 75 are not the earlier 44 rerun.** They are the original stage 2.10 files (45 tests:
+  the 44 at `53c1bb1`, plus one host-block policy case in `test_pac_attempt.py`) and the 30
+  new egress unit tests in `test_pac_attempt_egress.py`. Those 30 use a stand-in Podman; the
+  real-Podman evidence for egress is the integration test above.
 
 Two harness fixes on the way, neither in the launcher:
 - **`64789fc`.** A zone ID in a URL is `%25eth0`.
@@ -465,11 +473,74 @@ Two harness fixes on the way, neither in the launcher:
 **Evidence:** `results/pac-vm-evidence-20261204T033752Z.tgz` (sha256 `22fd9b20…a7b0`): the
 deploy log, each integration run, and the stage 2.10 log and JUnit XML.
 
+## Stage 2.13: deployment wiring and startup cleanup (`543034c`)
+
+Run 2026-12-04 on the same VM. **The test VM differs from a default host:** `nftables.service`
+is enabled there, by hand, for stage 2.11's reboot test (Fedora Cloud has it disabled, and its
+config file holds no rules). Every run from stage 2.11 on had it active.
+
+### The deployer: off, on, off again
+
+| Deploy | Result |
+|---|---|
+| defaults (`98fdb69`) | `ok=129 changed=5 failed=0`. `routes.yaml` has no `attempt_egress`; no `pac-attempt-egress` network or unit. PAC's own validation passes |
+| `pac_attempt_egress: true`, `pac_attempt_egress_allow: {claude: [example.com]}` (`98fdb69`) | `ok=130 changed=8 failed=0`. The network is not internal, `isolate=strict`, labelled `attempt-egress-out`, with DNS (the proxies resolve through it), and the deployer's own check of that passed. `routes.yaml` renders `attempt_egress` with the pac image, that network and the allowlist; `EgressConfig.from_routes` reads it back |
+| the networked attempt on the deployed settings (`fb4fd58`) | both egress integration tests passed: the fixture's own outbound network, and the deployed one with the deployed image and allowlist. Same results as stage 2.12 |
+| defaults again (`fb4fd58`) | `ok=128 changed=5 failed=0`. The unit is gone; the network was removed (PAC's label, no proxy on it); `routes.yaml` has no `attempt_egress` |
+
+The inventory change was the test's own and was reverted (`results/inventory-all.yml.before-egress`).
+
+### Startup cleanup
+
+`Sandbox.reap` used to remove every container labelled `pac.sandbox=1`. Attempt containers
+and proxies carry that label, so a sandbox worker restart would have killed live attempts.
+It now leaves them to `pac.attempt.reap_abandoned`, which the sandbox worker also runs at
+start. It removes only resources PAC labelled and named as an attempt's:
+- an attempt container that is not running, older than the 120 s provisioning grace;
+- a proxy or network whose attempt container is not running, older than the grace;
+- anything an earlier instance of the same launcher owner made, running or not (the launcher
+  calls this at its own start).
+
+A running attempt of another owner, anything younger than the grace, and anything without
+PAC's labels and names are kept. If cleanup fails, the sandbox worker logs it and still
+starts checks.
+
+**The restart test** (`test_pac_attempt_reap_integration.py`, at `98fdb69` and again at
+`543034c`):
+- Made: an exited attempt with its path, and a path with no attempt (both abandoned once
+  old); a running attempt of another owner with its path; a network and a container named
+  like an attempt's but without PAC's labels.
+- After waiting out the grace: a path still being provisioned.
+- `systemctl restart pac-sandbox`. The worker logged "removed 5 abandoned attempt
+  resource(s)": the exited attempt, its proxy and network, and the orphan proxy and network.
+  The running attempt and its path, the young path, and both look-alikes were still there.
+- A launcher started with the running attempt's owner removed that attempt and its path (its
+  previous instance's), and kept the rest.
+- Nothing was left after the test.
+
+### A defect found on the way (fixed in `543034c`)
+
+At `fb4fd58`, stage 2.10's `test_reap_removes_leftover_sandboxes` failed: Podman 6.1.3
+rejects `{{index .Labels "pac.kind"}}` in a `ps` template. The deployed worker had not hit it:
+it runs `podman-remote` from the Fedora 44 pac image, which accepted the template. `Sandbox.reap`
+now reads `podman ps --format json`, as the attempt cleanup already did.
+
+### Stage 2.10 at `543034c`
+
+82 passed, 2 environmental skips, 0 failed: `test_pac_attempt.py` 13,
+`test_pac_attempt_integration.py` 7, `test_pac_attempt_deployed.py` 9,
+`test_pac_sandbox_integration.py` 16, the egress unit tests 30 and the cleanup unit tests 7.
+
+**Evidence:** `results/pac-vm-evidence-20261204T044822Z.tgz` (sha256 `0ee0d530…5323`): the
+four deploy logs, the egress and restart test logs, both stage 2.10 runs, and the inventory
+before the test.
+
 ## Not covered here
 
-- **Deploying attempt egress.** The deployer neither creates the outbound network nor sets
-  `sandbox.attempt_egress`, and no allowlist is confirmed. Leftover attempt networks are
-  removed per attempt before the next try, not yet reaped when a worker starts.
+- **Confirmed allowlists.** The deployer can render them (stage 2.13), but no CLI's is
+  confirmed.
+- **A running attempt whose launcher is gone for good.** It is kept until a launcher with its
+  owner starts again. Nothing yet launches attempts, so no owner names are assigned.
 - **The real CLIs through the proxy.** Login and credential refresh by each CLI through
   `pac.egress` are untested (no real or disposable account on the VM).
 - A Squid configuration that refuses a ClientHello without SNI (R8). The owner chose

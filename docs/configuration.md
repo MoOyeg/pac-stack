@@ -135,6 +135,9 @@ resume one.
 | `pac_sandbox_memory` / `pac_sandbox_pids` | `4G` / 1024 | limits of each check's container |
 | `pac_sandbox_concurrency` | 4 | checks running at once, across all runs |
 | `pac_check_timeout` | 1800 | seconds each check may take |
+| `pac_attempt_egress` | `false` | Phase 2, not ready for use: each agent attempt's own network and `pac.egress` proxy. When `true`, the deployer creates the proxies' outbound network and renders `sandbox.attempt_egress`. Nothing launches attempts yet |
+| `pac_attempt_egress_network` | `pac-attempt-egress` | the proxies' outbound network: an ordinary bridge with `isolate=strict`, made by a Quadlet unit only while egress is on, and removed when it is turned off (if PAC labelled it and no proxy still uses it) |
+| `pac_attempt_egress_allow` | `{}` | per CLI, the host names it may reach on port 443, e.g. `{codex: [chatgpt.com]}`. None is confirmed yet. A CLI with no entry gets no attempt |
 | `pac_intake_minutes` | 5 | how often Intake looks for ticked items (0 turns it off) |
 | `pac_mirror_sync_minutes` | 10 | how often the read-only mirrors are fetched |
 | `pac_git_author` | `pac <pac@stack_host>` | author of PAC's commits |
