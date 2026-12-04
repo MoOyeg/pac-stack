@@ -1,7 +1,8 @@
 """pac.attempt_egress with a stand-in podman and nft: the per-attempt network (its bridge under
-the host block's prefix, what Podman reports checked), the registration of its bridge and
-gateway, the proxy, the attempt's proxy settings, the launch preflight, and teardown whatever
-fails. The real thing (root Podman, nftables): test_pac_attempt_egress_integration.py."""
+the host block's prefix, no DNS, what Podman reports checked), the proxy, the attempt's proxy
+settings, the launch preflight (the network unchanged, the live block covering its bridge),
+and teardown whatever fails. The real thing (root Podman, nftables):
+test_pac_attempt_egress_integration.py."""
 
 import dataclasses
 import json
@@ -42,6 +43,7 @@ if args[:2] == ["network", "create"]:
     opts = dict(o.split("=", 1) for o in flag("-o"))
     state["networks"][name] = {"name": name, "driver": "bridge", "network_interface": flag("--interface-name")[0],
                                "internal": "--internal" in args, "options": opts, "ipv6_enabled": False,
+                               "dns_enabled": "--disable-dns" not in args,
                                "subnets": [{"subnet": "10.89.7.0/24", "gateway": "10.89.7.1"}]}
     extra = over("net_override.json")
     if extra:
@@ -54,6 +56,12 @@ if args[:2] == ["network", "inspect"]:
         sys.exit(0 if over("no_outbound") is None else 125)
     if name not in state["networks"]:
         sys.exit(125)
+    # Someone changes the network between provisioning (one inspect) and the launch preflight.
+    later = over("changed_after_provision.json")
+    seen = int(over("inspected") or 0) + 1
+    open(f"{home}/inspected", "w").write(str(seen))
+    if later and seen > 1:
+        state["networks"][name].update(json.loads(later)); save()
     print(json.dumps([state["networks"][name]])); sys.exit(0)
 if args[:2] == ["network", "exists"]:
     sys.exit(0 if args[2] in state["networks"] else 1)
@@ -77,41 +85,26 @@ if args[0] == "rm":
     sys.exit(0)
 if args[0] == "run":  # the attempt: run its command as the container would
     rest = args[args.index("stub-image") + 6:]
-    if over("attempt_checks") is not None:  # what the attempt saw at launch
-        with open(f"{home}/at_launch.json", "w") as f:
-            json.dump({"networks": sorted(state["networks"]), "containers": state["containers"]}, f)
+    with open(f"{home}/at_launch.json", "w") as f:  # what was there when it started
+        json.dump({"networks": sorted(state["networks"]), "containers": state["containers"]}, f)
     os.umask(0o022); os.execvp(rest[0], rest)
 sys.exit(1)
 '''.replace("PYTHON", sys.executable).replace("OUTBOUND", OUTBOUND)
 
 
 class FakeNft:
-    """The deployed table, and its dns_gateways set, as hostblock._nft sees them."""
+    """The deployed table as hostblock._nft lists it; `deployed` False when it is gone."""
 
     def __init__(self):
-        self.pairs, self.deployed, self.calls = set(), True, []
+        self.deployed, self.calls = True, []
 
     def __call__(self, nft, *args, rules=None):
         self.calls.append(args)
         if args[:2] == ("-s", "-t"):
             if not self.deployed:
                 raise hostblock.HostBlockError("Error: No such file or directory")
-            return ("table inet pac_attempt_hostblock {\nset dns_gateways {\ntype ifname . ipv4_addr\n}\n"
-                    "chain input {\n" + hostblock._INPUT_CHAIN + "\n" + "\n".join(hostblock._DEPLOYED_RULES)
-                    + "\n}\n}\n")
-        if args[:2] == ("-j", "list"):
-            elems = [{"concat": list(p)} for p in sorted(self.pairs)]
-            return json.dumps({"nftables": [{"metainfo": {}}, {"set": {"name": "dns_gateways", "elem": elems}}]})
-        if args[0] in ("add", "delete") and args[1] == "element":
-            iface, _, addr = args[-1].strip("{} ").partition(" . ")
-            pair = (iface.strip('"'), addr)
-            if args[0] == "add":
-                self.pairs.add(pair)
-            elif pair in self.pairs:
-                self.pairs.remove(pair)
-            else:
-                raise hostblock.HostBlockError("Error: No such file or directory")
-            return ""
+            return ("table inet pac_attempt_hostblock {\nchain input {\n" + hostblock._INPUT_CHAIN + "\n"
+                    + "\n".join(hostblock._DEPLOYED_RULES) + "\n}\n}\n")
         raise AssertionError(args)
 
 
@@ -153,6 +146,9 @@ def state(home):
     return json.loads((home / "state.json").read_text())
 
 
+EMPTY = {"networks": {}, "containers": []}
+
+
 def test_names_are_deterministic_and_the_bridge_is_under_the_host_blocks_prefix():
     net, bridge, proxy = attempt_egress.names("pac-attempt-abc123-implement")
     assert attempt_egress.names("pac-attempt-abc123-implement") == (net, bridge, proxy)
@@ -161,14 +157,14 @@ def test_names_are_deterministic_and_the_bridge_is_under_the_host_blocks_prefix(
     assert attempt_egress.names("pac-attempt-abc123-review")[1] != bridge
 
 
-def test_provision_makes_the_network_registers_it_and_starts_the_proxy(egress, home, nft):
+def test_provision_makes_a_network_without_dns_and_starts_the_proxy(egress, home, nft):
     path = egress.provision("pac-attempt-abc123-implement", "abc123", "codex")
     net, bridge, proxy = attempt_egress.names("pac-attempt-abc123-implement")
     assert (path.network, path.bridge, path.gateway, path.proxy_address) == (net, bridge, "10.89.7.1", "10.89.7.2")
     create = next(c for c in podman_calls(home) if c[:2] == ["network", "create"])
     assert create[-1] == net and "--internal" in create and ["-o", "isolate=strict"] == create[3:5]
-    assert create[create.index("--interface-name") + 1] == bridge
-    assert nft.pairs == {(bridge, "10.89.7.1")}
+    assert "--disable-dns" in create and create[create.index("--interface-name") + 1] == bridge
+    assert nft.calls == []  # nothing on the host's firewall changes for an attempt
     run = next(c for c in podman_calls(home) if c[:2] == ["run", "-d"])
     flags = run[: run.index("stub-proxy-image")]
     pairs = [flags[i: i + 2] for i in range(len(flags) - 1)]
@@ -182,6 +178,7 @@ def test_provision_makes_the_network_registers_it_and_starts_the_proxy(egress, h
     allowed = [command[i + 1] for i, a in enumerate(command) if a == "--allow"]
     hosts = [command[i + 1] for i, a in enumerate(command) if a == "--host-address"]
     assert allowed == ["api.openai.com", "chatgpt.com"] and hosts == ["192.0.2.10", "::1"]
+    # A numeric proxy address: the attempt needs no DNS to find it.
     assert path.environment()["HTTPS_PROXY"] == "http://10.89.7.2:3128"
 
 
@@ -189,88 +186,73 @@ def test_provision_makes_the_network_registers_it_and_starts_the_proxy(egress, h
     ({"network_interface": "podman3"}, "bridge 'podman3'"),
     ({"internal": False}, "not internal"),
     ({"options": {}}, "not isolate=strict"),
+    ({"dns_enabled": True}, "DNS enabled"),
+    ({"dns_enabled": None}, "DNS enabled"),  # not reported: not known to be off
     ({"ipv6_enabled": True}, "IPv6 enabled"),
     ({"subnets": []}, "0 subnets"),
     ({"subnets": [{"subnet": "10.89.7.0/24", "gateway": "10.89.8.1"}]}, "with gateway"),
     ({"subnets": [{"subnet": "fd00::/64", "gateway": "fd00::1"}]}, "subnet fd00::/64"),
 ])
-def test_a_network_podman_made_otherwise_is_refused_and_removed(egress, home, nft, override, problem):
+def test_a_network_podman_made_otherwise_is_refused_and_removed(egress, home, override, problem):
     (home / "net_override.json").write_text(json.dumps(override))
     with pytest.raises(sandbox.SandboxError, match=problem):
         egress.provision("pac-attempt-abc123-implement", "abc123", "codex")
-    assert state(home)["networks"] == {} and nft.pairs == set()
+    assert state(home) == EMPTY
     assert not any(c[:2] == ["run", "-d"] for c in podman_calls(home))
 
 
 @pytest.mark.parametrize("trouble", ["proxy_fails", "proxy_silent"])
-def test_a_proxy_that_fails_or_never_listens_leaves_nothing(egress, home, nft, trouble):
+def test_a_proxy_that_fails_or_never_listens_leaves_nothing(egress, home, trouble):
     (home / trouble).write_text("")
     with pytest.raises(sandbox.SandboxError, match="proxy|run -d"):
         egress.provision("pac-attempt-abc123-implement", "abc123", "codex")
-    assert state(home) == {"networks": {}, "containers": []} and nft.pairs == set()
+    assert state(home) == EMPTY
 
 
-def test_no_allowlist_or_no_outbound_network_starts_nothing(egress, home, nft):
+def test_no_allowlist_or_no_outbound_network_starts_nothing(egress, home):
     with pytest.raises(sandbox.SandboxError, match="no egress allowlist for agy"):
         egress.provision("pac-attempt-abc123-implement", "abc123", "agy")
     (home / "outbound_internal").write_text("")
     with pytest.raises(sandbox.SandboxError, match="missing or internal"):
         egress.provision("pac-attempt-abc123-implement", "abc123", "codex")
-    assert not any(c[:2] == ["network", "create"] for c in podman_calls(home)) and nft.pairs == set()
+    assert not any(c[:2] == ["network", "create"] for c in podman_calls(home))
 
 
-def test_registration_refuses_a_bridge_outside_the_prefix(nft):
-    with pytest.raises(hostblock.HostBlockError, match="not under pac-at-"):
-        hostblock.register("podman3", "10.89.7.1")
-    with pytest.raises(ValueError):
-        hostblock.register("pac-at-x", "fd00::1")
-    assert nft.pairs == set()
-
-
-def test_registration_replaces_a_stale_gateway_on_the_same_bridge(nft):
-    nft.pairs = {("pac-at-aaaa", "10.89.1.1"), ("pac-at-bbbb", "10.89.2.1")}
-    hostblock.register("pac-at-aaaa", "10.89.9.1")
-    assert nft.pairs == {("pac-at-aaaa", "10.89.9.1"), ("pac-at-bbbb", "10.89.2.1")}
-
-
-@pytest.mark.parametrize("pairs, ok", [
-    ({("pac-at-aaaa", "10.89.1.1")}, True),
-    ({("pac-at-aaaa", "10.89.1.1"), ("pac-at-bbbb", "10.89.2.1")}, True),
-    (set(), False),
-    ({("pac-at-aaaa", "10.89.5.1")}, False),
-    ({("pac-at-aaaa", "10.89.1.1"), ("pac-at-aaaa", "10.89.5.1")}, False),
-])
-def test_the_preflight_wants_exactly_this_pair(nft, pairs, ok):
-    nft.pairs = set(pairs)
+@pytest.mark.parametrize("bridge, ok", [("pac-at-1234abcd", True), ("podman3", False), ("pac-at", False),
+                                        ("pac-at-toolongname1", False)])
+def test_the_preflight_wants_the_live_block_covering_this_bridge(nft, bridge, ok):
     if ok:
-        hostblock.require_registered("pac-at-aaaa", "10.89.1.1")
+        hostblock.require_covered(bridge)
     else:
-        with pytest.raises(hostblock.HostBlockError, match="dns_gateways holds"):
-            hostblock.require_registered("pac-at-aaaa", "10.89.1.1")
+        with pytest.raises(hostblock.HostBlockError, match="does not cover it"):
+            hostblock.require_covered(bridge)
     nft.deployed = False
     with pytest.raises(hostblock.HostBlockError):
-        hostblock.require_registered("pac-at-aaaa", "10.89.1.1")
+        hostblock.require_covered("pac-at-1234abcd")
 
 
-def test_teardown_removes_everything_and_tries_each_part(egress, home, nft):
+def test_teardown_removes_everything_and_tries_each_part(egress, home):
     path = egress.provision("pac-attempt-abc123-implement", "abc123", "codex")
     (home / "network_rm_fails").write_text("")
     with pytest.raises(sandbox.SandboxError, match="network rm"):
         egress.teardown("pac-attempt-abc123-implement")
-    assert state(home)["containers"] == [] and nft.pairs == set()  # the others went regardless
+    assert state(home)["containers"] == []  # the proxy went regardless
     assert path.network in state(home)["networks"]
     (home / "network_rm_fails").unlink()
     egress.teardown("pac-attempt-abc123-implement")
     egress.teardown("pac-attempt-abc123-implement")  # nothing left is fine
-    assert state(home)["networks"] == {}
+    assert state(home) == EMPTY
 
 
-def test_an_earlier_tries_leftovers_go_before_a_new_path(egress, home, nft):
+def test_an_earlier_tries_leftovers_go_before_a_new_path(egress, home):
     egress.provision("pac-attempt-abc123-implement", "abc123", "codex")
-    nft.pairs.add((attempt_egress.names("pac-attempt-abc123-implement")[1], "10.89.3.1"))  # a stale gateway
+    before = len(podman_calls(home))
     egress.provision("pac-attempt-abc123-implement", "abc123", "codex")
     assert len(state(home)["networks"]) == 1 and len(state(home)["containers"]) == 1
-    assert nft.pairs == {(attempt_egress.names("pac-attempt-abc123-implement")[1], "10.89.7.1")}
+    second = podman_calls(home)[before:]
+    removed = [i for i, c in enumerate(second) if c[:2] == ["network", "rm"] or c[0] == "rm"]
+    created = next(i for i, c in enumerate(second) if c[:2] == ["network", "create"])
+    assert len(removed) == 2 and max(removed) < created  # the old proxy and network, before the new
 
 
 # ---- through the launcher ----------------------------------------------------------------------
@@ -278,12 +260,10 @@ def test_a_networked_attempt_runs_on_its_own_network_with_its_proxy_and_leaves_n
     launcher = attempt.AttemptLauncher(sb, "stub-image", egress=egress)
     s = spec(workdir, environment={**spec(workdir).environment, "HTTPS_PROXY": "http://elsewhere:1",
                                    "NO_PROXY": "*"})
-    (home / "attempt_checks").write_text("")
     result = launcher.run(s, command=["bash", "-c", f"echo '{CLAUDE_OK}'"])
     assert result.status == "ok"
-    net, bridge, proxy = attempt_egress.names(launcher.container_name(s))
-    seen = json.loads((home / "at_launch.json").read_text())
-    assert seen == {"networks": [net], "containers": [proxy]}
+    net, _bridge, proxy = attempt_egress.names(launcher.container_name(s))
+    assert json.loads((home / "at_launch.json").read_text()) == {"networks": [net], "containers": [proxy]}
     run = next(c for c in podman_calls(home) if c[0] == "run" and c[1] == "--rm")
     flags = run[: run.index("stub-image")]
     pairs = [flags[i: i + 2] for i in range(len(flags) - 1)]
@@ -291,28 +271,30 @@ def test_a_networked_attempt_runs_on_its_own_network_with_its_proxy_and_leaves_n
     env = [flags[i + 1] for i, a in enumerate(flags) if a == "--env"]
     assert "HTTPS_PROXY=http://10.89.7.2:3128" in env and "NO_PROXY=" in env
     assert not any("elsewhere" in e or e == "NO_PROXY=*" for e in env)
-    # The preflight ran against the exact pair, before the attempt.
-    assert ("-j", "list", "set", "inet", "pac_attempt_hostblock", "dns_gateways") in nft.calls
-    assert state(home) == {"networks": {}, "containers": []} and nft.pairs == set()
+    # The preflight checked the live block, then the attempt ran.
+    assert nft.calls == [("-s", "-t", "-y", "list", "table", "inet", "pac_attempt_hostblock")]
+    assert state(home) == EMPTY
 
 
-def test_a_networked_attempt_is_not_started_when_its_registration_is_gone(egress, sb, workdir, home, nft, monkeypatch):
-    real = hostblock.require_registered
-
-    def lose_it(interface, gateway, nft_bin="nft"):
-        hostblock_fake.pairs.clear()  # someone removed it between provisioning and launch
-        return real(interface, gateway, nft_bin)
-
-    hostblock_fake = nft
-    monkeypatch.setattr(hostblock, "require_registered", lose_it)
+@pytest.mark.parametrize("trouble, why", [
+    ("block_gone", "host block preflight failed"),
+    ({"network_interface": "podman9"}, "is not as required: bridge 'podman9'"),
+    ({"dns_enabled": True}, "is not as required: DNS enabled"),
+    ({"subnets": [{"subnet": "10.89.8.0/24", "gateway": "10.89.8.1"}]}, "changed since it was provisioned"),
+])
+def test_a_networked_attempt_is_not_started_unless_the_preflight_passes(egress, sb, workdir, home, nft, trouble, why):
+    if trouble == "block_gone":
+        nft.deployed = False
+    else:
+        (home / "changed_after_provision.json").write_text(json.dumps(trouble))
     launcher = attempt.AttemptLauncher(sb, "stub-image", egress=egress)
-    with pytest.raises(sandbox.SandboxError, match="host block preflight failed: dns_gateways holds"):
+    with pytest.raises(sandbox.SandboxError, match=why):
         launcher.run(spec(workdir), command=["bash", "-c", f"echo '{CLAUDE_OK}'"])
     assert not any(c[0] == "run" and c[1] == "--rm" for c in podman_calls(home))
-    assert state(home) == {"networks": {}, "containers": []}
+    assert state(home) == EMPTY
 
 
-def test_cancellation_tears_the_path_down(egress, sb, workdir, home, nft):
+def test_cancellation_tears_the_path_down(egress, sb, workdir, home):
     launcher = attempt.AttemptLauncher(sb, "stub-image", egress=egress)
 
     def cancel(_elapsed):
@@ -320,7 +302,7 @@ def test_cancellation_tears_the_path_down(egress, sb, workdir, home, nft):
 
     with pytest.raises(KeyboardInterrupt):
         launcher.run(spec(workdir), heartbeat=cancel, command=["sleep", "2"])
-    assert state(home) == {"networks": {}, "containers": []} and nft.pairs == set()
+    assert state(home) == EMPTY
 
 
 def test_egress_needs_the_host_block_and_none_stays_the_default(sb, egress, workdir):

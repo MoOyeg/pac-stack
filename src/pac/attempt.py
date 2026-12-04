@@ -17,9 +17,9 @@ What an attempt's container is, built by pac.sandbox.Sandbox like a check's:
     every temp-file convention point there, nothing of it outlives the container, and no other
     attempt can see it;
   - the network is `none`, unless the launcher is given an egress (pac.attempt_egress): then
-    the attempt's own internal network, with HTTPS_PROXY set for that network's own proxy.
-    The launcher refuses an egress unless the deployment requires the host block, and checks
-    the host block and the network's registration in it before every networked launch;
+    the attempt's own internal network, without DNS, with HTTPS_PROXY set to its own proxy's
+    address. The launcher refuses an egress unless the deployment requires the host block,
+    and before every networked launch checks that the live block covers the network's bridge;
   - read-only root, no capabilities, no new privileges, private namespaces, the pids and memory
     limits, the agents' slice, an empty /run/secrets, the mount guard before the CLI starts;
   - the environment: the route's, less what would point the CLI at the agent worker's own files
@@ -193,12 +193,11 @@ class AttemptLauncher:
             def stop(_elapsed):
                 reason, last[0] = pac_agent.over_budget(budget, last[0], time.monotonic())
                 return reason
-        if self.sandbox.attempt_hostblock_required:
+        if path is not None:  # the network as Podman has it now, and the live block covering its bridge
+            self.egress.preflight(path)
+        elif self.sandbox.attempt_hostblock_required:
             try:
-                if path is None:
-                    hostblock.require_deployed()
-                else:  # the policy, and this attempt's bridge and gateway registered in it
-                    hostblock.require_registered(path.bridge, path.gateway)
+                hostblock.require_deployed()
             except hostblock.HostBlockError as exc:
                 raise SandboxError(f"attempt host block preflight failed: {exc}") from exc
         self.sandbox.verify_source(spec.workdir)  # last thing before Podman mounts it

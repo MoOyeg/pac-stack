@@ -143,6 +143,13 @@ def test_an_attempt_runs_and_is_classified_as_run_agents_is(sb, home, workdir):
             iifname . ip daddr @dns_gateways tcp dport 53 accept
             iifname "pac-at-*" counter drop
         }
+    }""",  # the earlier policy, with a DNS exception: refused now
+    """table inet pac_attempt_hostblock {
+        chain input {
+            type filter hook input priority -10; policy accept;
+            ct state established,related accept
+            iifname "pac-at-*" counter drop
+        }
     }""",
 ])
 def test_host_preflight_checks_live_rules_before_launch(sb, home, workdir, monkeypatch, rules):
@@ -153,7 +160,7 @@ def test_host_preflight_checks_live_rules_before_launch(sb, home, workdir, monke
     monkeypatch.setattr(hostblock, "_nft", listing)
     launcher = attempt.AttemptLauncher(dataclasses.replace(sb, attempt_hostblock_required=True), "stub-image")
     command = ["bash", "-c", f"echo '{CLAUDE_OK}'"]
-    if rules.startswith("table inet"):
+    if rules.startswith("table inet") and "dns_gateways" not in rules:
         assert launcher.run(spec(workdir), command=command).status == "ok"
     else:
         with pytest.raises(sandbox.SandboxError, match="host block preflight failed"):

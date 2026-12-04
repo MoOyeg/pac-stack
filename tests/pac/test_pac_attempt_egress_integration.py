@@ -1,15 +1,19 @@
 """A networked attempt against real root Podman and the deployed host block (pac.attempt_egress):
-from inside the attempt, an allowlisted name works through its proxy; a name off the list,
+from inside the attempt, an allowlisted name works through its proxy, and a name off the list,
 a direct connection, the host by its gateway address and by host.containers.internal all
-fail; DNS reaches only the network's own aardvark-dns. While it runs, exactly its bridge and
-gateway are registered; afterwards its proxy, network and registration are gone.
+fail. DNS is the proxy's only: the attempt gets no answer over UDP or TCP from its gateway,
+from the resolvers in its resolv.conf, or from public resolvers. While it runs, its network is
+the one checked, with its bridge under pac-at-; afterwards its proxy and network are gone.
 
-DISPOSABLE VM ONLY: it changes the live dns_gateways set, opens a listener on the host and
-reaches example.com. Runs only as root, with PAC_EGRESS_VM=1 and the deployed host block:
+The attempt runs in the proxy's image (the pac image): it has curl and Python for the probes.
+
+DISPOSABLE VM ONLY: it opens a listener on the host and reaches example.com. Runs only as
+root, with PAC_EGRESS_VM=1 and the deployed host block:
 
     sudo PAC_EGRESS_VM=1 .venv/bin/python -m pytest -rA tests/pac/test_pac_attempt_egress_integration.py
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -24,9 +28,10 @@ import test_pac_sandbox_integration as base
 
 from pac import attempt, attempt_egress, hostblock
 
-IMAGE, make, podman, runs = base.IMAGE, base.make, base.podman, base.runs
+make, podman, runs = base.make, base.podman, base.runs
 PROXY_IMAGE = os.environ.get("PAC_EGRESS_PROXY_IMAGE", "localhost/pac-stack/pac:latest")
 ALLOWED, OFF_LIST = "example.com", "example.org"
+PUBLIC_RESOLVERS = ("1.1.1.1", "8.8.8.8")
 HOST_PORT = 18491
 
 
@@ -49,17 +54,43 @@ def _why_skip() -> str:
 REASON = _why_skip()
 pytestmark = pytest.mark.skipif(bool(REASON), reason=REASON)
 
+# Every DNS server the attempt might try: its gateway, its resolv.conf, public resolvers. One
+# JSON line per (server, transport): "answer" is a failure of the test.
+DNS_PROBE = r"""
+import json, re, socket, struct, sys
+QUERY = struct.pack(">HHHHHH", 0x2a2a, 0x0100, 1, 0, 0, 0) + b"\x07example\x03com\x00" + struct.pack(">HH", 1, 1)
+def udp(server):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+    s.sendto(QUERY, (server, 53))
+    return len(s.recv(512))
+def tcp(server):
+    s = socket.create_connection((server, 53), timeout=3)
+    s.sendall(struct.pack(">H", len(QUERY)) + QUERY)
+    return len(s.recv(514))
+gateway = sys.argv[1]
+servers = [gateway, *re.findall(r"^nameserver\s+(\S+)", open("/etc/resolv.conf").read(), re.M), *sys.argv[2:]]
+for server in dict.fromkeys(servers):
+    for name, fn in (("udp", udp), ("tcp", tcp)):
+        try:
+            got = f"answer {fn(server)} bytes"
+        except OSError as exc:
+            got = f"none: {type(exc).__name__}: {exc}"
+        print("DNS " + json.dumps({"server": server, "transport": name, "result": got}))
+"""
+
 PROBES = f"""
 exec 3>&1 1>&2
-gw=$(awk '/^nameserver/ {{print $2; exit}}' /etc/resolv.conf)
-echo "GATEWAY=$gw"
+gw=$PAC_TEST_GATEWAY
+echo "RESOLV: $(grep -v '^#' /etc/resolv.conf | tr '\\n' ' ')"
 code=$(curl -sS -o /dev/null -w '%{{http_code}}' --max-time 30 https://{ALLOWED}/); echo "ALLOWED=$code rc=$?"
 curl -sS -o /dev/null --max-time 30 https://{OFF_LIST}/; echo "OFF_LIST rc=$?"
 curl -sS -o /dev/null --noproxy '*' --connect-timeout 5 --max-time 8 https://1.1.1.1/; echo "DIRECT rc=$?"
 curl -sS -o /dev/null --noproxy '*' --connect-timeout 5 --max-time 8 http://$gw:{HOST_PORT}/; echo "GATEWAY_LISTENER rc=$?"
 curl -sS -o /dev/null --noproxy '*' --connect-timeout 5 --max-time 8 http://host.containers.internal:{HOST_PORT}/; echo "HCI_LISTENER rc=$?"
-getent hosts "$PAC_PROXY_NAME" && echo "DNS_INTERNAL ok" || echo "DNS_INTERNAL failed"
-getent hosts {ALLOWED} && echo "DNS_EXTERNAL answered" || echo "DNS_EXTERNAL none"
+getent ahostsv4 {ALLOWED} >/dev/null && echo "RESOLVER answered" || echo "RESOLVER none"
+python3 -I - "$gw" {' '.join(PUBLIC_RESOLVERS)} <<'PY'
+{DNS_PROBE}
+PY
 printf '%s\\n' '{{"result": "done", "is_error": false}}' >&3
 """
 
@@ -94,24 +125,32 @@ def drops() -> int:
     raise AssertionError(out)
 
 
-def test_a_networked_attempt_reaches_only_its_allowlist_and_leaves_nothing(runs, tmp_path, outbound, host_listener):
-    sb = make(runs, attempt_hostblock_required=True)
+def test_a_networked_attempt_reaches_only_its_allowlist_through_its_proxy(runs, tmp_path, outbound, host_listener):
+    sb = make(runs, image=PROXY_IMAGE, attempt_hostblock_required=True)
     config = attempt_egress.EgressConfig(image=PROXY_IMAGE, outbound_network=outbound,
                                          allow={"claude": frozenset({ALLOWED})})
     egress = attempt_egress.AttemptEgress(sb, config)
-    launcher = attempt.AttemptLauncher(sb, IMAGE, egress=egress)
+    launcher = attempt.AttemptLauncher(sb, PROXY_IMAGE, egress=egress)
     spec = attempt.AttemptSpec(run_id="run1", stage="implement", role="implementer", cli="claude", model="m",
-                               workdir=str(runs / "run1" / "repo"), prompt="p", max_turns=1, timeout=180,
-                               environment={})
+                               workdir=str(runs / "run1" / "repo"), prompt="p", max_turns=1, timeout=180)
     name = launcher.container_name(spec)
     network, bridge, proxy = attempt_egress.names(name)
-    spec = attempt.AttemptSpec(**{**spec.__dict__, "environment": {"PAC_PROXY_NAME": proxy}})
+    # The gateway Podman will pick is not known yet: provision reads it; the probes need it.
+    provision = egress.provision
+    seen = {}
+
+    def provision_and_tell(container, run_id, cli):
+        path = provision(container, run_id, cli)
+        seen["path"] = path
+        object.__setattr__(spec, "environment", {"PAC_TEST_GATEWAY": path.gateway})
+        return path
+
+    egress.provision = provision_and_tell
     during = []
 
     def heartbeat(_elapsed):
-        during.append(({p for p in hostblock.registered() if p[0] == bridge},
-                       podman("network", "exists", network).returncode,
-                       podman("container", "exists", proxy).returncode))
+        info = json.loads(podman("network", "inspect", network).stdout)[0]
+        during.append((info["network_interface"], info["dns_enabled"], podman("container", "exists", proxy).returncode))
 
     before = drops()
     log = tmp_path / "attempt.log"
@@ -119,14 +158,19 @@ def test_a_networked_attempt_reaches_only_its_allowlist_and_leaves_nothing(runs,
     out = log.read_text().split("--- stdout ---", 1)[1]
     print(out)
     assert result.status == "ok", out
-    gateway = next(line.split("=", 1)[1] for line in out.splitlines() if line.startswith("GATEWAY="))
+    path = seen["path"]
+    assert path.bridge == bridge and path.bridge.startswith(hostblock.BRIDGE_PREFIX)
     assert "ALLOWED=200 rc=0" in out, out
-    assert "OFF_LIST rc=0" not in out and "DIRECT rc=0" not in out, out
-    assert "GATEWAY_LISTENER rc=28" in out and "HCI_LISTENER rc=28" in out, out  # dropped: no answer at all
-    assert "DNS_INTERNAL ok" in out and "DNS_EXTERNAL none" in out, out
-    assert during and all(seen == ({(bridge, gateway)}, 0, 0) for seen in during), during
+    assert "OFF_LIST rc=56" in out, out  # the proxy's 403
+    assert "DIRECT rc=0" not in out, out
+    assert "GATEWAY_LISTENER rc=28" in out, out  # dropped: no answer at all
+    assert "HCI_LISTENER rc=28" in out or "HCI_LISTENER rc=6" in out, out  # dropped, or no such name
+    assert "RESOLVER none" in out, out
+    dns = [json.loads(line[4:]) for line in out.splitlines() if line.startswith("DNS {")]
+    servers = {d["server"] for d in dns}
+    assert {path.gateway, *PUBLIC_RESOLVERS} <= servers and len(dns) == 2 * len(servers), out
+    assert not [d for d in dns if d["result"].startswith("answer")], dns
+    assert during and all(d == (bridge, False, 0) for d in during), during
     assert drops() > before
-    assert podman("network", "exists", network).returncode == 1
-    assert podman("container", "exists", proxy).returncode == 1
-    assert podman("container", "exists", name).returncode == 1
-    assert not any(p[0] == bridge for p in hostblock.registered())
+    for kind, what in (("network", network), ("container", proxy), ("container", name)):
+        assert podman(kind, "exists", what).returncode == 1, what

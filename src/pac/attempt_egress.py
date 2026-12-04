@@ -6,22 +6,25 @@ the CLIs' allowlists are not yet confirmed on the VM. Without it attempts keep `
 
 For each attempt the launcher, on the Podman host, provisions and later removes together:
 
-  - an internal network, `pac-att-<attempt>` (`--internal`, `isolate=strict`), whose bridge is
-    named under hostblock.BRIDGE_PREFIX (`pac-at-` and 8 hex digits of the attempt's name), so
-    the deployed host block drops everything it sends to the host. Podman picks the subnet;
-    the launcher then inspects the network Podman actually created and refuses it unless it
-    is that bridge, internal, strictly isolated, IPv4 only, with one subnet and its gateway;
-  - the registration of that exact (bridge, gateway) pair in the host block's dns_gateways
-    set, so the attempt can ask aardvark-dns (which answers internal names only) and nothing
-    else on the host. The launch preflight checks the pair; teardown removes it whatever else
-    fails, so the set at boot, and between attempts, is empty;
+  - an internal network, `pac-att-<attempt>` (`--internal`, `isolate=strict`,
+    `--disable-dns`), whose bridge is named under hostblock.BRIDGE_PREFIX (`pac-at-` and 8 hex
+    digits of the attempt's name), so the deployed host block drops everything it sends to the
+    host, DNS included. Podman picks the subnet; the launcher then inspects the network Podman
+    actually created and refuses it unless it is that bridge, internal, strictly isolated,
+    without DNS, IPv4 only, with one subnet and its gateway;
   - one proxy container, pac.egress, on a fixed address of that network and on the outbound
     network (an ordinary bridge, the proxies' only way out). It listens on its attempt-side
     address only, with the attempt CLI's name allowlist and the host's own addresses fixed at
     start. It runs read-only, as nobody, with no capabilities, in the agents' slice.
 
-The attempt container joins only its own network and gets HTTPS_PROXY for its proxy. With no
-route out, a client that ignores the variable simply fails.
+DNS is the proxy's only: the attempt gets its proxy's numeric address in HTTPS_PROXY, sends it
+names in CONNECT, and pac.egress resolves each name and vets the address before connecting.
+The attempt itself can resolve nothing -- not internal names, which it does not need, and not
+external ones, from the gateway or any resolver. The proxy's own resolver is the outbound
+network's. With no route out, a client that ignores HTTPS_PROXY simply fails.
+
+Before the attempt starts, the launcher inspects its network again and checks that the live
+host block covers that bridge (hostblock.require_covered).
 """
 
 from __future__ import annotations
@@ -70,7 +73,7 @@ class EgressConfig:
         if data is None:
             return None
         if not isinstance(data, dict):
-            raise ValueError("routes.yaml sandbox.attempt_egress must be a mapping")
+            raise TypeError("routes.yaml sandbox.attempt_egress must be a mapping")
         unknown = set(data) - {"image", "outbound_network", "allow", "memory", "pids"}
         if unknown:
             raise ValueError(f"routes.yaml sandbox.attempt_egress: unknown keys {sorted(unknown)}")
@@ -139,6 +142,8 @@ def checked_network(info: dict, network: str, bridge: str) -> tuple[str, str]:
         problems.append("not internal")
     if (info.get("options") or {}).get("isolate") != "strict":
         problems.append("not isolate=strict")
+    if info.get("dns_enabled") is not False:
+        problems.append("DNS enabled")
     if info.get("ipv6_enabled"):
         problems.append("IPv6 enabled")
     subnets = info.get("subnets") or []
@@ -215,13 +220,10 @@ class AttemptEgress:
         network, bridge, proxy = names(container)
         self.teardown(container)  # an earlier try's network and proxy: gone first
         try:
-            self._must("network", "create", "--internal", "-o", "isolate=strict", "--interface-name", bridge,
+            self._must("network", "create", "--internal", "-o", "isolate=strict", "--disable-dns",
+                       "--interface-name", bridge,
                        "--label", f"{LABEL}=1", "--label", NET_KIND, "--label", f"pac.run={run_id}", network)
             subnet, gateway = checked_network(self._inspect_network(network), network, bridge)
-            try:
-                hostblock.register(bridge, gateway, self.nft)
-            except hostblock.HostBlockError as exc:
-                raise SandboxError(f"registering {bridge} . {gateway}: {exc}") from exc
             address = proxy_address(subnet, gateway)
             command = ["-I", PROXY_SCRIPT, "--listen", f"{address}:{PROXY_PORT}", "--attempt", container]
             for name in sorted(allow):
@@ -245,6 +247,17 @@ class AttemptEgress:
                 log.error("%s: removing a partly made egress path: %s", container, exc)
             raise
 
+    def preflight(self, path: EgressPath) -> None:
+        """Just before the attempt starts: the network is still what was checked, and the live
+        host block covers its actual bridge. SandboxError otherwise."""
+        info = self._inspect_network(path.network)
+        if checked_network(info, path.network, path.bridge) != (path.subnet, path.gateway):
+            raise SandboxError(f"attempt network {path.network} changed since it was provisioned")
+        try:
+            hostblock.require_covered(info["network_interface"], self.nft)
+        except hostblock.HostBlockError as exc:
+            raise SandboxError(f"attempt host block preflight failed: {exc}") from exc
+
     def _wait_ready(self, proxy: str) -> None:
         deadline = time.monotonic() + READY_SECONDS
         while True:
@@ -259,9 +272,9 @@ class AttemptEgress:
             time.sleep(0.2)
 
     def teardown(self, container: str) -> None:
-        """Remove the proxy, the network and the bridge's registration, each tried whatever
-        happened to the others. SandboxError naming what could not be removed."""
-        network, bridge, proxy = names(container)
+        """Remove the proxy and the network, each tried whatever happened to the other.
+        SandboxError naming what could not be removed."""
+        network, _bridge, proxy = names(container)
         failures = []
         try:
             self.sandbox.remove_for_sure(proxy)
@@ -276,11 +289,5 @@ class AttemptEgress:
                 break
             if attempt == REMOVE_ATTEMPTS - 1:
                 failures.append(f"podman network rm {network}: {(done.stderr or done.stdout).strip()[-300:]}")
-        try:
-            for iface, gateway in hostblock.registered(self.nft):
-                if iface == bridge:
-                    hostblock.unregister(iface, gateway, self.nft)
-        except hostblock.HostBlockError as exc:
-            failures.append(f"unregistering {bridge}: {exc}")
         if failures:
             raise SandboxError(f"{container}: egress path not fully removed: " + "; ".join(failures))

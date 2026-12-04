@@ -20,16 +20,20 @@ can still reach an attempt's containers; an attempt cannot open anything to the 
 The table is separate from netavark's: a drop in any base chain is final, so netavark's own
 rules cannot reopen what this one drops.
 
-The deployed table covers a reserved bridge prefix even before Podman creates the bridges.
-Only IPv4 gateway addresses explicitly registered for their bridge can receive DNS. The VM
-comparison uses a separate table for its temporary networks.
+The deployed table (DEPLOYED_TABLE) differs from the evaluation one in two ways. It covers
+the reserved bridge prefix, pac-at-*, before Podman creates any bridge. And it has no DNS
+exception: deployed attempt networks are created without DNS (pac.attempt_egress), so an
+attempt resolves nothing itself, and its proxy resolves and vets every destination. A DNS
+accept here would not be enough anyway: an accept in one base chain does not stop another's
+reject, and firewalld rejects DNS from internal Podman networks (VM, 2026-12-04). The
+evaluation harness (tools/egress-compare) keeps its own table, TABLE, with the DNS exception
+it was measured with.
 """
 
 from __future__ import annotations
 
 import argparse
 import ipaddress
-import json
 import re
 import subprocess
 import sys
@@ -39,7 +43,6 @@ TABLE = "pac_eval_attempt_hostblock"
 PRIORITY = "filter - 10"  # before the default filter chains, netavark's included
 DEPLOYED_TABLE = "pac_attempt_hostblock"
 BRIDGE_PREFIX = "pac-at-"
-_DNS_SET = "dns_gateways"
 _NFT_TIMEOUT = 10
 _IFNAME = re.compile(r"[A-Za-z0-9_.-]{1,15}")
 
@@ -91,12 +94,9 @@ def listing(nft: str = "nft") -> str:
 
 _DEPLOYED_RULES = (
     "ct state established,related accept",
-    f"iifname . ip daddr @{_DNS_SET} udp dport 53 accept",
-    f"iifname . ip daddr @{_DNS_SET} tcp dport 53 accept",
     f'iifname "{BRIDGE_PREFIX}*" counter drop',
 )
 _INPUT_CHAIN = "type filter hook input priority -10; policy accept;"
-_DNS_TYPE = "type ifname . ipv4_addr"
 
 
 class HostBlockError(RuntimeError):
@@ -114,13 +114,13 @@ def _nft(nft: str, *args: str, rules: str | None = None) -> str:
 
 
 def install_deployed(nft: str = "nft") -> None:
-    """Install or update the live rules atomically, preserving registered DNS gateways."""
+    """Install the live table, replacing any earlier version of it in one transaction."""
     table = f"inet {DEPLOYED_TABLE}"
     commands = [
         f"add table {table}",
-        f"add set {table} {_DNS_SET} {{ {_DNS_TYPE}; }}",
+        f"delete table {table}",
+        f"add table {table}",
         f"add chain {table} input {{ {_INPUT_CHAIN} }}",
-        f"flush chain {table} input",
         *(f"add rule {table} input {rule}" for rule in _DEPLOYED_RULES),
     ]
     _nft(nft, "-f", "-", rules="\n".join(commands) + "\n")
@@ -128,66 +128,19 @@ def install_deployed(nft: str = "nft") -> None:
 
 
 def require_deployed(nft: str = "nft") -> None:
-    """Check the live policy, ignoring set entries and counters that change during normal use."""
+    """Check the live policy, ignoring the counter."""
     actual = _nft(nft, "-s", "-t", "-y", "list", "table", "inet", DEPLOYED_TABLE)
-    expected = [
-        f"table inet {DEPLOYED_TABLE} {{",
-        f"set {_DNS_SET} {{", _DNS_TYPE, "}",
-        "chain input {", _INPUT_CHAIN, *_DEPLOYED_RULES, "}", "}",
-    ]
+    expected = [f"table inet {DEPLOYED_TABLE} {{", "chain input {", _INPUT_CHAIN, *_DEPLOYED_RULES, "}", "}"]
     if [line.strip() for line in actual.splitlines() if line.strip()] != expected:
         raise HostBlockError(f"live nftables policy for {DEPLOYED_TABLE} differs from the required policy")
 
 
-def _attempt_network(interface: str, gateway: str) -> AttemptNetwork:
-    net = AttemptNetwork(interface, gateway)
-    if not interface.startswith(BRIDGE_PREFIX):
-        raise HostBlockError(f"bridge {interface!r} is not under {BRIDGE_PREFIX}*: the host block would not cover it")
-    return net
-
-
-def registered(nft: str = "nft") -> set[tuple[str, str]]:
-    """The (bridge, gateway) pairs that may receive DNS, as the kernel holds them."""
-    try:
-        data = json.loads(_nft(nft, "-j", "list", "set", "inet", DEPLOYED_TABLE, _DNS_SET))
-        pairs = set()
-        for item in data["nftables"]:
-            for elem in item.get("set", {}).get("elem", []):
-                interface, gateway = elem["concat"]
-                pairs.add((str(interface), str(gateway)))
-        return pairs
-    except (ValueError, KeyError, TypeError) as exc:
-        raise HostBlockError(f"cannot read {_DNS_SET}: {exc!r}") from exc
-
-
-def register(interface: str, gateway: str, nft: str = "nft") -> None:
-    """Let one attempt bridge reach DNS on its own gateway (aardvark-dns). Called as the
-    attempt's network is provisioned, after Podman's own view of it has been checked."""
-    net = _attempt_network(interface, gateway)
-    stale = {pair for pair in registered(nft) if pair[0] == net.interface and pair[1] != net.gateway}
-    for iface, addr in stale:  # a gateway left from an earlier network on the same bridge name
-        _nft(nft, "delete", "element", "inet", DEPLOYED_TABLE, _DNS_SET, f'{{ "{iface}" . {addr} }}')
-    _nft(nft, "add", "element", "inet", DEPLOYED_TABLE, _DNS_SET, f'{{ "{net.interface}" . {net.gateway} }}')
-
-
-def unregister(interface: str, gateway: str, nft: str = "nft") -> None:
-    """Remove the pair; nothing if it is absent. HostBlockError if it is still there after."""
-    net = AttemptNetwork(interface, gateway)
-    pair = (net.interface, net.gateway)
-    if pair in registered(nft):
-        _nft(nft, "delete", "element", "inet", DEPLOYED_TABLE, _DNS_SET, f'{{ "{net.interface}" . {net.gateway} }}')
-    if pair in registered(nft):
-        raise HostBlockError(f"{net.interface} . {net.gateway} is still registered")
-
-
-def require_registered(interface: str, gateway: str, nft: str = "nft") -> None:
-    """The launch preflight for a networked attempt: the deployed policy, and exactly this
-    bridge's gateway registered for it (no other address on the same bridge)."""
-    net = _attempt_network(interface, gateway)
+def require_covered(interface: str, nft: str = "nft") -> None:
+    """The launch preflight for a networked attempt: its actual bridge is under the deployed
+    table's prefix, and the live table is the required one."""
+    if not _IFNAME.fullmatch(interface) or not interface.startswith(BRIDGE_PREFIX):
+        raise HostBlockError(f"bridge {interface!r} is not under {BRIDGE_PREFIX}*: the host block does not cover it")
     require_deployed(nft)
-    for_bridge = {addr for iface, addr in registered(nft) if iface == net.interface}
-    if for_bridge != {net.gateway}:
-        raise HostBlockError(f"{_DNS_SET} holds {sorted(for_bridge)} for {net.interface}, not exactly {net.gateway}")
 
 
 def main() -> int:
