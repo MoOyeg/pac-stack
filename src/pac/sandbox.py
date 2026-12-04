@@ -138,7 +138,7 @@ class Sandbox:
         data = dict(routes.sandbox or {})
         unknown = set(data) - {"image", "runs_host_dir", "network", "user", "memory", "pids", "tmp_size",
                                "cgroup_parent", "podman", "podman_args", "environment", "concurrency",
-                               "host_exposure_acknowledged", "attempt_hostblock_required"}
+                               "host_exposure_acknowledged", "attempt_hostblock_required", "attempt_egress"}
         if unknown:
             raise ValueError(f"routes.yaml sandbox: unknown keys {sorted(unknown)}")
         for key in ("image", "runs_host_dir"):

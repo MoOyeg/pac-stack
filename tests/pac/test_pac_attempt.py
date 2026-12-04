@@ -83,7 +83,7 @@ def test_the_environment_is_the_routes_less_the_agent_workers_paths(sb, workdir)
 
 
 def test_settings_that_would_weaken_an_attempt_are_refused(sb, workdir):
-    with pytest.raises(ValueError, match="only none"):
+    with pytest.raises(ValueError, match="none, or a per-attempt network through egress"):
         attempt.AttemptLauncher(sb, "stub-image", network="pac-isolated")
     with pytest.raises(ValueError, match="SELinux"):
         attempt.AttemptLauncher(sb, "stub-image", selinux_types={"codex": "spc_t"})

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import re
 import subprocess
 import sys
@@ -136,6 +137,57 @@ def require_deployed(nft: str = "nft") -> None:
     ]
     if [line.strip() for line in actual.splitlines() if line.strip()] != expected:
         raise HostBlockError(f"live nftables policy for {DEPLOYED_TABLE} differs from the required policy")
+
+
+def _attempt_network(interface: str, gateway: str) -> AttemptNetwork:
+    net = AttemptNetwork(interface, gateway)
+    if not interface.startswith(BRIDGE_PREFIX):
+        raise HostBlockError(f"bridge {interface!r} is not under {BRIDGE_PREFIX}*: the host block would not cover it")
+    return net
+
+
+def registered(nft: str = "nft") -> set[tuple[str, str]]:
+    """The (bridge, gateway) pairs that may receive DNS, as the kernel holds them."""
+    try:
+        data = json.loads(_nft(nft, "-j", "list", "set", "inet", DEPLOYED_TABLE, _DNS_SET))
+        pairs = set()
+        for item in data["nftables"]:
+            for elem in item.get("set", {}).get("elem", []):
+                interface, gateway = elem["concat"]
+                pairs.add((str(interface), str(gateway)))
+        return pairs
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HostBlockError(f"cannot read {_DNS_SET}: {exc!r}") from exc
+
+
+def register(interface: str, gateway: str, nft: str = "nft") -> None:
+    """Let one attempt bridge reach DNS on its own gateway (aardvark-dns). Called as the
+    attempt's network is provisioned, after Podman's own view of it has been checked."""
+    net = _attempt_network(interface, gateway)
+    stale = {pair for pair in registered(nft) if pair[0] == net.interface and pair[1] != net.gateway}
+    for iface, addr in stale:  # a gateway left from an earlier network on the same bridge name
+        _nft(nft, "delete", "element", "inet", DEPLOYED_TABLE, _DNS_SET, f'{{ "{iface}" . {addr} }}')
+    _nft(nft, "add", "element", "inet", DEPLOYED_TABLE, _DNS_SET, f'{{ "{net.interface}" . {net.gateway} }}')
+
+
+def unregister(interface: str, gateway: str, nft: str = "nft") -> None:
+    """Remove the pair; nothing if it is absent. HostBlockError if it is still there after."""
+    net = AttemptNetwork(interface, gateway)
+    pair = (net.interface, net.gateway)
+    if pair in registered(nft):
+        _nft(nft, "delete", "element", "inet", DEPLOYED_TABLE, _DNS_SET, f'{{ "{net.interface}" . {net.gateway} }}')
+    if pair in registered(nft):
+        raise HostBlockError(f"{net.interface} . {net.gateway} is still registered")
+
+
+def require_registered(interface: str, gateway: str, nft: str = "nft") -> None:
+    """The launch preflight for a networked attempt: the deployed policy, and exactly this
+    bridge's gateway registered for it (no other address on the same bridge)."""
+    net = _attempt_network(interface, gateway)
+    require_deployed(nft)
+    for_bridge = {addr for iface, addr in registered(nft) if iface == net.interface}
+    if for_bridge != {net.gateway}:
+        raise HostBlockError(f"{_DNS_SET} holds {sorted(for_bridge)} for {net.interface}, not exactly {net.gateway}")
 
 
 def main() -> int:

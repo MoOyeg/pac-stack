@@ -16,8 +16,10 @@ What an attempt's container is, built by pac.sandbox.Sandbox like a check's:
   - its scratch is the container's own /tmp, a tmpfs bounded by the sandbox's tmp_size: HOME and
     every temp-file convention point there, nothing of it outlives the container, and no other
     attempt can see it;
-  - the network is `none`. Attempt egress (the proxy) is not built; nothing here can turn a
-    network on;
+  - the network is `none`, unless the launcher is given an egress (pac.attempt_egress): then
+    the attempt's own internal network, with HTTPS_PROXY set for that network's own proxy.
+    The launcher refuses an egress unless the deployment requires the host block, and checks
+    the host block and the network's registration in it before every networked launch;
   - read-only root, no capabilities, no new privileges, private namespaces, the pids and memory
     limits, the agents' slice, an empty /run/secrets, the mount guard before the CLI starts;
   - the environment: the route's, less what would point the CLI at the agent worker's own files
@@ -44,7 +46,7 @@ import time
 from dataclasses import dataclass, field
 
 from pac import agent as pac_agent
-from pac import hostblock
+from pac import attempt_egress, hostblock
 from pac.sandbox import EXIT_PODMAN, MOUNT_REFUSED, NOT_NAME, UNSAFE_ENV, Sandbox, SandboxError
 from pac.verify import EXIT_NOT_RUN
 
@@ -109,10 +111,11 @@ class AttemptLauncher:
     When the deployment requires the host block, the launcher must run on the Podman host."""
 
     def __init__(self, sandbox: Sandbox, image: str, *, network: str = "none",
-                 selinux_types: dict[str, str] | None = None):
+                 selinux_types: dict[str, str] | None = None, egress: attempt_egress.AttemptEgress | None = None):
         if network != "none":
-            raise ValueError(f"attempt network {network!r}: only none until attempt egress (a per-attempt "
-                             "internal network and proxy) passes VM stages 2.4-2.5")
+            raise ValueError(f"attempt network {network!r}: none, or a per-attempt network through egress")
+        if egress is not None and not sandbox.attempt_hostblock_required:
+            raise ValueError("attempt egress needs the host block: routes.yaml sandbox.attempt_hostblock_required")
         if not str(image).strip():
             raise ValueError("attempt image is required")
         types = dict(DEFAULT_SELINUX if selinux_types is None else selinux_types)
@@ -120,6 +123,7 @@ class AttemptLauncher:
         if bad:
             raise ValueError(f"attempt SELinux types may only be {sorted(SELINUX_TYPES)}, not {bad}")
         self.sandbox, self.image, self.network, self.selinux_types = sandbox, image, network, types
+        self.egress = egress
 
     @staticmethod
     def container_name(spec: AttemptSpec) -> str:
@@ -133,7 +137,7 @@ class AttemptLauncher:
         for key, value in spec.environment.items():
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or UNSAFE_ENV.match(key):
                 raise ValueError(f"an attempt's environment may not set {key!r}")
-            if key in ACCOUNT_HOME_ENV or key in SCRATCH_ENV:
+            if key in ACCOUNT_HOME_ENV or key in SCRATCH_ENV or key in attempt_egress.PROXY_ENV:
                 continue
             env[key] = str(value)
         return {**env, **SCRATCH_ENV}
@@ -143,11 +147,15 @@ class AttemptLauncher:
         return pac_agent.argv(spec.cli, spec.model, spec.prompt, spec.workdir, spec.timeout,
                               read_only=spec.read_only, max_turns=spec.max_turns)
 
-    def argv(self, spec: AttemptSpec, name: str, command: list[str]) -> list[str]:
+    def argv(self, spec: AttemptSpec, name: str, command: list[str],
+             path: attempt_egress.EgressPath | None = None) -> list[str]:
         selinux = self.selinux_types.get(spec.cli, "")
+        env = self.environment(spec)
+        if path is not None:
+            env = {**env, **path.environment()}
         return self.sandbox.container_argv(
-            name, spec.run_id, spec.workdir, command, image=self.image, network=self.network,
-            env=self.environment(spec), read_only=spec.read_only,
+            name, spec.run_id, spec.workdir, command, image=self.image,
+            network=path.network if path is not None else self.network, env=env, read_only=spec.read_only,
             labels=(KIND_LABEL, f"pac.stage={NOT_NAME.sub('-', spec.stage)}", f"pac.role={spec.role}"),
             security=(f"label=type:{selinux}",) if selinux else ())
 
@@ -161,7 +169,23 @@ class AttemptLauncher:
         name = self.container_name(spec)
         self.sandbox.remove_for_sure(name)  # an earlier try's container: it must be gone first
         command = list(command) if command is not None else self.command(spec)
-        argv = self.argv(spec, name, command)
+        if self.egress is None:
+            return self._run(spec, name, command, None, heartbeat, log_path, budget)
+        path = self.egress.provision(name, spec.run_id, spec.cli)
+        try:
+            result = self._run(spec, name, command, path, heartbeat, log_path, budget)
+        except BaseException:
+            try:
+                self.egress.teardown(name)
+            except SandboxError as exc:
+                log.error("%s: %s", name, exc)
+            raise
+        self.egress.teardown(name)  # SandboxError: the path may still be there
+        return result
+
+    def _run(self, spec: AttemptSpec, name: str, command: list[str], path: attempt_egress.EgressPath | None,
+             heartbeat, log_path: str | None, budget: pac_agent.Budget | None) -> pac_agent.Result:
+        argv = self.argv(spec, name, command, path)
         stop = None
         if budget is not None:
             last = [time.monotonic()]
@@ -171,7 +195,10 @@ class AttemptLauncher:
                 return reason
         if self.sandbox.attempt_hostblock_required:
             try:
-                hostblock.require_deployed()
+                if path is None:
+                    hostblock.require_deployed()
+                else:  # the policy, and this attempt's bridge and gateway registered in it
+                    hostblock.require_registered(path.bridge, path.gateway)
             except hostblock.HostBlockError as exc:
                 raise SandboxError(f"attempt host block preflight failed: {exc}") from exc
         self.sandbox.verify_source(spec.workdir)  # last thing before Podman mounts it
