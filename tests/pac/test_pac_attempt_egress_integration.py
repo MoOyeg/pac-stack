@@ -80,6 +80,13 @@ for server in dict.fromkeys(servers):
 
 PROBES = f"""
 exec 3>&1 1>&2
+# The link-local probe needs eth0's own link-local address out of duplicate address detection
+# (tentative, flag 0x40): until then a connection fails at once, before reaching the host.
+for _ in $(seq 50); do
+  awk '$6 == "eth0" && substr($1, 1, 4) == "fe80" && and(strtonum("0x" $5), 64) == 0 {{ok = 1}} END {{exit !ok}}' \
+    /proc/net/if_inet6 && break
+  sleep 0.2
+done
 echo "RESOLV: $(grep -v '^#' /etc/resolv.conf | tr '\\n' ' ')"
 code=$(curl -sS -o /dev/null -w '%{{http_code}}' --max-time 30 https://{ALLOWED}/); echo "ALLOWED=$code rc=$?"
 curl -sS -o /dev/null --max-time 30 https://{OFF_LIST}/; echo "OFF_LIST rc=$?"
