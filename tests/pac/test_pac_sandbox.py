@@ -3,6 +3,7 @@ passed or inherited), path mapping, settings, exit codes, timeout, cancellation 
 The boundary itself is tested against a real Podman in test_pac_sandbox_integration.py."""
 
 import dataclasses
+import json
 import subprocess
 import os
 import stat
@@ -237,7 +238,11 @@ def test_cancellation_removes_the_container(sb, home, workdir, monkeypatch):
 def test_reap_removes_every_leftover_check_and_no_attempt(sb, home):
     """Attempts' containers and proxies share the label but may be live: they are
     pac.attempt.reap_abandoned's to decide. A check container has no pac.kind (<no value>)."""
-    (home / "ps.txt").write_text("aaa <no value>\nbbb attempt\nccc attempt-proxy\nddd\n")
+    (home / "ps.txt").write_text(json.dumps([
+        {"Id": "aaa", "Labels": {"pac.sandbox": "1", "pac.run": "r1"}},
+        {"Id": "bbb", "Labels": {"pac.sandbox": "1", "pac.kind": "attempt"}},
+        {"Id": "ccc", "Labels": {"pac.sandbox": "1", "pac.kind": "attempt-proxy"}},
+        {"Id": "ddd", "Labels": None}]))
     assert sb.reap() == ["aaa", "ddd"]
     assert [c[-1] for c in calls(home) if c[0] == "rm"] == ["aaa", "ddd"]
     assert calls(home)[0][:4] == ["ps", "--all", "--no-trunc", "--filter"]
@@ -369,7 +374,7 @@ def test_a_failed_rm_of_a_container_that_is_gone_is_fine(sb, home, workdir):
 
 
 def test_reap_tries_every_leftover_and_names_the_ones_it_could_not_remove(sb, home):
-    (home / "ps.txt").write_text("aaa\nbbb\nccc\n")
+    (home / "ps.txt").write_text(json.dumps([{"Id": i, "Labels": {"pac.sandbox": "1"}} for i in ("aaa", "bbb", "ccc")]))
     (home / "rm.sh").write_text('for a; do :; done; [ "$a" = bbb ] && { echo busy >&2; exit 2; }; exit 0\n')
     (home / "exists").touch()
     with pytest.raises(sandbox.SandboxError, match="bbb") as raised:

@@ -36,6 +36,7 @@ test_pac_sandbox_integration.py (the boundary itself, with a real Podman).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -440,12 +441,15 @@ class Sandbox:
         Attempts' containers and proxies carry the same label but are not checks: they may be
         live, and pac.attempt.reap_abandoned decides about them. Tries every one; raises
         SandboxError naming those it could not remove."""
-        done = self._podman("ps", "--all", "--no-trunc", "--filter", f"label={LABEL}=1",
-                            "--format", '{{.ID}} {{index .Labels "pac.kind"}}')
+        done = self._podman("ps", "--all", "--no-trunc", "--filter", f"label={LABEL}=1", "--format", "json")
         if done.returncode != 0:
             raise RuntimeError(f"podman ps failed: {done.stderr.strip() or done.stdout.strip()}")
-        ids = [line.split()[0] for line in done.stdout.splitlines()
-               if line.strip() and not (line.split()[1:2] or [""])[0].startswith("attempt")]
+        try:
+            found = json.loads(done.stdout or "[]")
+        except ValueError as exc:
+            raise RuntimeError(f"podman ps: not JSON: {exc}") from exc
+        ids = [c["Id"] for c in found
+               if not str((c.get("Labels") or {}).get("pac.kind", "")).startswith("attempt")]
         failed = []
         for cid in ids:
             try:
