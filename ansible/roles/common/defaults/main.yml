@@ -149,6 +149,13 @@ pac_sandbox_memory: 4G                        # per check
 pac_sandbox_pids: 1024                        # per check
 pac_sandbox_concurrency: 4                    # checks at once, across all runs
 pac_check_timeout: 1800                       # seconds per check
+# Attempt egress (Phase 2): each agent attempt gets its own internal network without DNS and its
+# own pac.egress proxy (docs/phase2-runtime-evaluation.md, network policy). OFF: nothing launches
+# attempts yet (run_agent is unchanged), and no CLI's allowlist is confirmed. When true, the
+# deployer creates the proxies' outbound network and renders sandbox.attempt_egress.
+pac_attempt_egress: false
+pac_attempt_egress_network: pac-attempt-egress  # an ordinary bridge (isolate=strict): the proxies' way out
+pac_attempt_egress_allow: {}                    # CLI -> names it may reach on 443, e.g. {codex: [chatgpt.com]}
 # Tracker names, when an existing project uses different ones (pac.tracker.DEFAULT_*).
 pac_tracker: {}
 pac_mirror_sync_minutes: 10

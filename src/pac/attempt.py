@@ -27,6 +27,16 @@ What an attempt's container is, built by pac.sandbox.Sandbox like a check's:
   - no credential: the selected account's login reaches attempts in step 5, by the account
     mount or Sandbox.secret_args, never through this module's arguments.
 
+Startup cleanup (reap_abandoned) removes an abandoned attempt's container, network and proxy,
+and nothing else: only resources PAC labelled and named as an attempt's, and never one of a
+live attempt. A launcher labels what it makes with its owner (the stable name of its worker:
+one launcher per owner at a time) and its instance (new for each process). Abandoned means:
+  - made by an earlier instance of this launcher's owner: that process is gone, so nothing
+    supervises the attempt any more and Temporal retries it;
+  - or an attempt container that is not running, or a network or proxy whose attempt
+    container is not running, older than PROVISION_GRACE (younger may still be starting).
+A running attempt of another owner, or a young one, is live and kept.
+
 A timeout, a cancellation and the attempt's budget remove the container, which ends every
 process the CLI started; so does a finished attempt, before its result counts. A container
 left by an earlier try of the same attempt is removed before the next starts, so an
@@ -40,14 +50,16 @@ test_pac_attempt_integration.py (the boundary, with a real Podman).
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 
 from pac import agent as pac_agent
 from pac import attempt_egress, hostblock
-from pac.sandbox import EXIT_PODMAN, MOUNT_REFUSED, NOT_NAME, UNSAFE_ENV, Sandbox, SandboxError
+from pac.sandbox import EXIT_PODMAN, LABEL, MOUNT_REFUSED, NOT_NAME, UNSAFE_ENV, Sandbox, SandboxError
 from pac.verify import EXIT_NOT_RUN
 
 log = logging.getLogger("pac.attempt")
@@ -68,6 +80,8 @@ ACCOUNT_HOME_ENV = frozenset({"CODEX_HOME", "CLAUDE_CONFIG_DIR"})
 # mount /dev/pts (VM stage 3); it keeps MCS separation. Codex only, as for the Phase 1 pools.
 SELINUX_TYPES = frozenset({"container_engine_t"})
 DEFAULT_SELINUX = {"codex": "container_engine_t"}
+OWNER_LABEL, INSTANCE_LABEL = "pac.owner", "pac.instance"
+PROVISION_GRACE = 120.0  # seconds: a younger attempt resource may still be starting
 STDOUT_LIMIT = 8 * 2**20  # characters of the CLI's stdout kept (its JSON result is at the end)
 STDERR_LIMIT = 256 * 2**10
 
@@ -111,7 +125,8 @@ class AttemptLauncher:
     When the deployment requires the host block, the launcher must run on the Podman host."""
 
     def __init__(self, sandbox: Sandbox, image: str, *, network: str = "none",
-                 selinux_types: dict[str, str] | None = None, egress: attempt_egress.AttemptEgress | None = None):
+                 selinux_types: dict[str, str] | None = None, egress: attempt_egress.AttemptEgress | None = None,
+                 owner: str = ""):
         if network != "none":
             raise ValueError(f"attempt network {network!r}: none, or a per-attempt network through egress")
         if egress is not None and not sandbox.attempt_hostblock_required:
@@ -124,6 +139,17 @@ class AttemptLauncher:
             raise ValueError(f"attempt SELinux types may only be {sorted(SELINUX_TYPES)}, not {bad}")
         self.sandbox, self.image, self.network, self.selinux_types = sandbox, image, network, types
         self.egress = egress
+        if owner and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", owner):
+            raise ValueError(f"not an owner name: {owner!r}")
+        self.owner, self.instance = owner, uuid.uuid4().hex[:16]
+
+    def labels(self) -> tuple[str, ...]:
+        """The launcher's own labels, on everything it makes for an attempt."""
+        return (f"{OWNER_LABEL}={self.owner}", f"{INSTANCE_LABEL}={self.instance}") if self.owner else ()
+
+    def reap(self) -> list[str]:
+        """At the launcher's start: remove what abandoned attempts left (reap_abandoned)."""
+        return reap_abandoned(self.sandbox, owner=self.owner, instance=self.instance)
 
     @staticmethod
     def container_name(spec: AttemptSpec) -> str:
@@ -156,7 +182,8 @@ class AttemptLauncher:
         return self.sandbox.container_argv(
             name, spec.run_id, spec.workdir, command, image=self.image,
             network=path.network if path is not None else self.network, env=env, read_only=spec.read_only,
-            labels=(KIND_LABEL, f"pac.stage={NOT_NAME.sub('-', spec.stage)}", f"pac.role={spec.role}"),
+            labels=(KIND_LABEL, f"pac.stage={NOT_NAME.sub('-', spec.stage)}", f"pac.role={spec.role}",
+                    *self.labels()),
             security=(f"label=type:{selinux}",) if selinux else ())
 
     def run(self, spec: AttemptSpec, *, heartbeat=None, log_path: str | None = None,
@@ -171,7 +198,7 @@ class AttemptLauncher:
         command = list(command) if command is not None else self.command(spec)
         if self.egress is None:
             return self._run(spec, name, command, None, heartbeat, log_path, budget)
-        path = self.egress.provision(name, spec.run_id, spec.cli)
+        path = self.egress.provision(name, spec.run_id, spec.cli, labels=self.labels())
         try:
             result = self._run(spec, name, command, path, heartbeat, log_path, budget)
         except BaseException:
@@ -214,3 +241,74 @@ class AttemptLauncher:
                        " ".join(done.err.split())[-300:]
         return pac_agent.outcome(spec.cli, command, done.out, done.err, done.code, done.seconds,
                                  timed_out=done.timed_out, exceeded=done.stopped, log_path=log_path, note=note)
+
+
+def _containers(sandbox: Sandbox) -> list[dict]:
+    done = sandbox._podman("ps", "--all", "--no-trunc", "--filter", f"label={LABEL}=1", "--format", "json")
+    if done.returncode != 0:
+        raise SandboxError(f"podman ps failed: {(done.stderr or done.stdout).strip()[-300:]}")
+    try:
+        found = json.loads(done.stdout or "[]")
+    except ValueError as exc:
+        raise SandboxError(f"podman ps: not JSON: {exc}") from exc
+    out = []
+    for c in found:
+        names, labels = c.get("Names") or [], c.get("Labels") or {}
+        if len(names) == 1 and labels.get(LABEL) == "1":
+            out.append({"name": names[0], "running": c.get("State") == "running",
+                        "created": float(c.get("Created") or 0), "labels": labels})
+    return out
+
+
+def reap_abandoned(sandbox: Sandbox, *, owner: str = "", instance: str = "", grace: float = PROVISION_GRACE,
+                   now=time.time) -> list[str]:
+    """Remove what abandoned attempts left (the module's docstring says which are), and keep
+    every other resource. Returns the names removed; SandboxError naming any that could not
+    be. With no owner (the sandbox worker at its start) only the age and state rules apply."""
+    def previous(labels):
+        return bool(owner) and labels.get(OWNER_LABEL) == owner and labels.get(INSTANCE_LABEL) != instance
+
+    def old(created):
+        return now() - created > grace
+
+    containers = _containers(sandbox)
+    kind = {"attempt": [], "attempt-proxy": []}
+    for c in containers:
+        k = c["labels"].get("pac.kind")
+        if k == "attempt" and c["name"].startswith(NAME_PREFIX) and not c["name"].endswith(attempt_egress.PROXY_SUFFIX):
+            kind["attempt"].append(c)
+        elif k == "attempt-proxy" and c["name"].endswith(attempt_egress.PROXY_SUFFIX):
+            kind["attempt-proxy"].append(c)
+    removed, failed, live = [], [], set()
+
+    def remove(name, how):
+        try:
+            how(name)
+            removed.append(name)
+        except SandboxError as exc:
+            failed.append(str(exc))
+
+    for c in kind["attempt"]:
+        if previous(c["labels"]) or (not c["running"] and old(c["created"])):
+            remove(c["name"], sandbox.remove_for_sure)
+        else:
+            live.add(c["name"])
+    for c in kind["attempt-proxy"]:
+        if previous(c["labels"]) or (c["labels"].get(attempt_egress.ATTEMPT_LABEL) not in live and old(c["created"])):
+            remove(c["name"], sandbox.remove_for_sure)
+
+    def remove_network(name):
+        why = attempt_egress.remove_network(sandbox, name)
+        if why:
+            raise SandboxError(why)
+
+    for n in attempt_egress.attempt_networks(sandbox):
+        labels = n.get("labels") or {}
+        if previous(labels) or (labels.get(attempt_egress.ATTEMPT_LABEL) not in live
+                                and old(attempt_egress.created_at(n.get("created", "")))):
+            remove(n["name"], remove_network)
+    if removed:
+        log.info("removed %d abandoned attempt resource(s): %s", len(removed), ", ".join(removed))
+    if failed:
+        raise SandboxError("abandoned attempt resources not removed: " + "; ".join(failed))
+    return removed

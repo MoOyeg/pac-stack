@@ -12,6 +12,16 @@
       for use: a check on it can reach services listening on the host's addresses. To run it anyway,
       knowing that, also set pac_sandbox_network_accept_host_exposure: true.
 
+- name: Attempt egress settings are well formed
+  ansible.builtin.assert:
+    that:
+      - pac_attempt_egress_network is match('^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+      - pac_attempt_egress_network not in ['pac-sandbox', 'podman', stack_network | default('pac-stack')]
+      - pac_attempt_egress_allow is mapping
+    fail_msg: >-
+      pac_attempt_egress_network must be a network name of its own, and pac_attempt_egress_allow a
+      mapping of CLI name to a list of host names (PAC checks the names when it validates routes.yaml).
+
 - name: Credentials PAC needs
   block:
     - name: The tracker API key and the forge tokens are stored
@@ -145,7 +155,9 @@
     podman run --rm -v {{ stack_etc }}/pac:/etc/pac:ro,z {{ images.pac }}
     python -c "from pac.config import load_routes, load_apps; from pac.sandbox import Sandbox;
     r = load_routes('/etc/pac/routes.yaml'); a = load_apps('/etc/pac/apps'); s = Sandbox.from_routes(r);
-    print(len(r.pools), 'pools,', len(a), 'apps, sandbox network', s.network)"
+    from pac.attempt_egress import EgressConfig; e = EgressConfig.from_routes(r);
+    print(len(r.pools), 'pools,', len(a), 'apps, sandbox network', s.network, ', attempt egress',
+    'off' if e is None else 'on via ' + e.outbound_network + ' for ' + (','.join(sorted(e.allow)) or 'no CLI'))"
   changed_when: false
 
 # ---- Control API users -------------------------------------------------------------------
@@ -236,6 +248,28 @@
       Options=isolate=strict
   register: pac_sandbox_network_unit
 
+- name: The attempt proxies' outbound network (only with pac_attempt_egress)
+  ansible.builtin.copy:
+    dest: /etc/containers/systemd/pac-attempt-egress.network
+    mode: "0644"
+    content: |
+      # Managed by pac-stack. The pac.egress proxies' only way out (pac_attempt_egress). Not
+      # internal: the proxies reach the internet through it. isolate=strict: not the stack's
+      # other networks. Attempts are never on it.
+      [Network]
+      NetworkName={{ pac_attempt_egress_network }}
+      Options=isolate=strict
+      Label=pac.kind=attempt-egress-out
+  register: pac_egress_network_unit
+  when: pac_attempt_egress | bool
+
+- name: No outbound network for attempt proxies when attempt egress is off
+  ansible.builtin.file:
+    path: /etc/containers/systemd/pac-attempt-egress.network
+    state: absent
+  register: pac_egress_network_unit_gone
+  when: not (pac_attempt_egress | bool)
+
 - name: Control worker, control API, mirror sync and the sandbox worker
   ansible.builtin.template:
     src: "{{ item }}.container.j2"
@@ -321,6 +355,40 @@
   ansible.builtin.systemd_service:
     name: pac-sandbox-network.service
     state: "{{ 'restarted' if pac_sandbox_network_unit.changed else 'started' }}"
+
+- name: Start the attempt proxies' outbound network
+  ansible.builtin.systemd_service:
+    name: pac-attempt-egress-network.service
+    state: "{{ 'restarted' if pac_egress_network_unit.changed else 'started' }}"
+  when: pac_attempt_egress | bool
+
+- name: Check the attempt proxies' outbound network
+  ansible.builtin.command: >-
+    podman network inspect {{ pac_attempt_egress_network }}
+    --format '{{ '{{' }}.Internal{{ '}}' }} {{ '{{' }}index .Options "isolate"{{ '}}' }} {{ '{{' }}index .Labels "pac.kind"{{ '}}' }}'
+  register: pac_egress_network_check
+  changed_when: false
+  failed_when: pac_egress_network_check.stdout | trim != 'false strict attempt-egress-out'
+  when: pac_attempt_egress | bool
+
+- name: Is there an outbound network PAC made for attempt proxies
+  ansible.builtin.command: >-
+    podman network inspect {{ pac_attempt_egress_network }}
+    --format '{{ '{{' }}index .Labels "pac.kind"{{ '}}' }}'
+  register: pac_egress_network_left
+  changed_when: false
+  failed_when: false
+  when: not (pac_attempt_egress | bool)
+
+- name: Remove it once attempt egress is off (only PAC's, and kept while a proxy still uses it)
+  ansible.builtin.command: podman network rm {{ pac_attempt_egress_network }}
+  register: pac_egress_network_rm
+  changed_when: pac_egress_network_rm.rc == 0
+  failed_when: false
+  when:
+    - not (pac_attempt_egress | bool)
+    - pac_egress_network_left.rc | default(1) == 0
+    - pac_egress_network_left.stdout | trim == 'attempt-egress-out'
 
 - name: Start the control worker, the control API and the sandbox worker
   ansible.builtin.systemd_service:

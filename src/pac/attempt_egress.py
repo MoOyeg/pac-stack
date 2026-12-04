@@ -29,6 +29,7 @@ host block covers that bridge (hostblock.require_covered).
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import ipaddress
 import json
@@ -49,6 +50,7 @@ PROXY_PORT = 3128
 PROXY_SCRIPT = "/opt/pac/src/pac/egress.py"  # in the pac image; standard library only
 NET_KIND = "pac.kind=attempt-net"
 PROXY_KIND = "pac.kind=attempt-proxy"
+ATTEMPT_LABEL = "pac.attempt"  # on a network and a proxy: the attempt container they serve
 READY_SECONDS = 20.0
 REMOVE_ATTEMPTS = 3
 # The attempt's proxy settings, set by the launcher only: a route's own value is dropped.
@@ -211,9 +213,10 @@ class AttemptEgress:
         except ValueError as exc:
             raise SandboxError(f"podman network inspect {network}: not JSON: {exc}") from exc
 
-    def provision(self, container: str, run_id: str, cli: str) -> EgressPath:
-        """The attempt's network, its registration and its proxy, ready; or SandboxError with
-        whatever was made removed again."""
+    def provision(self, container: str, run_id: str, cli: str, labels: tuple[str, ...] = ()) -> EgressPath:
+        """The attempt's network and its proxy, ready; or SandboxError with whatever was made
+        removed again. `labels` (the launcher's owner and instance) go on both, with the
+        attempt's name, so startup cleanup can tell whose they are (pac.attempt.reap_abandoned)."""
         allow = self.config.allowlist(cli)
         outbound = self._inspect_network(self.config.outbound_network)
         if not outbound or outbound.get("internal") is not False:
@@ -221,10 +224,12 @@ class AttemptEgress:
         hosts = self.host_addresses()
         network, bridge, proxy = names(container)
         self.teardown(container)  # an earlier try's network and proxy: gone first
+        tags = []
+        for label in (f"{LABEL}=1", f"pac.run={run_id}", f"{ATTEMPT_LABEL}={container}", *labels):
+            tags += ["--label", label]
         try:
             self._must("network", "create", "--internal", "-o", "isolate=strict", "--disable-dns",
-                       "--interface-name", bridge,
-                       "--label", f"{LABEL}=1", "--label", NET_KIND, "--label", f"pac.run={run_id}", network)
+                       "--interface-name", bridge, "--label", NET_KIND, *tags, network)
             subnet, gateway = checked_network(self._inspect_network(network), network, bridge)
             address = proxy_address(subnet, gateway)
             command = ["-I", PROXY_SCRIPT, "--listen", f"{address}:{PROXY_PORT}", "--attempt", container]
@@ -232,8 +237,7 @@ class AttemptEgress:
                 command += ["--allow", name]
             for addr in sorted(hosts):
                 command += ["--host-address", addr]
-            args = ["run", "-d", "--name", proxy, "--label", f"{LABEL}=1", "--label", PROXY_KIND,
-                    "--label", f"pac.run={run_id}", "--network", f"{network}:ip={address}",
+            args = ["run", "-d", "--name", proxy, "--label", PROXY_KIND, *tags, "--network", f"{network}:ip={address}",
                     "--network", self.config.outbound_network, "--read-only", "--cap-drop", "ALL",
                     "--security-opt", "no-new-privileges", "--user", "65534:65534",
                     "--pids-limit", str(self.config.pids), "--memory", self.config.memory]
@@ -282,14 +286,50 @@ class AttemptEgress:
             self.sandbox.remove_for_sure(proxy)
         except SandboxError as exc:
             failures.append(str(exc))
-        for attempt in range(REMOVE_ATTEMPTS):
-            exists = self._podman("network", "exists", network)
-            if exists.returncode == 1:
-                break
-            done = self._podman("network", "rm", "--force", network)
-            if done.returncode == 0:
-                break
-            if attempt == REMOVE_ATTEMPTS - 1:
-                failures.append(f"podman network rm {network}: {(done.stderr or done.stdout).strip()[-300:]}")
+        failure = remove_network(self.sandbox, network)
+        if failure:
+            failures.append(failure)
         if failures:
             raise SandboxError(f"{container}: egress path not fully removed: " + "; ".join(failures))
+
+
+def remove_network(sandbox, network: str) -> str:
+    """Remove an attempt network, retried; "" when it is gone, else why not. --force: whatever
+    is still attached to it goes too, which only ever is that attempt's own."""
+    done = None
+    for _ in range(REMOVE_ATTEMPTS):
+        try:
+            if sandbox._podman("network", "exists", network, timeout=60).returncode == 1:
+                return ""
+            done = sandbox._podman("network", "rm", "--force", network, timeout=60)
+        except subprocess.TimeoutExpired:
+            continue
+        if done.returncode == 0:
+            return ""
+    detail = (done.stderr or done.stdout).strip()[-300:] if done is not None else "timed out"
+    return f"podman network rm {network}: {detail}"
+
+
+def attempt_networks(sandbox) -> list[dict]:
+    """Every attempt network PAC made: labelled as one, and named as one."""
+    done = sandbox._podman("network", "ls", "--filter", f"label={LABEL}=1", "--filter", f"label={NET_KIND}",
+                           "--format", "json", timeout=60)
+    if done.returncode != 0:
+        raise SandboxError(f"podman network ls failed: {(done.stderr or done.stdout).strip()[-300:]}")
+    try:
+        nets = json.loads(done.stdout or "[]")
+    except ValueError as exc:
+        raise SandboxError(f"podman network ls: not JSON: {exc}") from exc
+    return [n for n in nets if str(n.get("name", "")).startswith(NET_PREFIX)
+            and (n.get("labels") or {}).get(LABEL) == "1"
+            and (n.get("labels") or {}).get("pac.kind") == NET_KIND.split("=", 1)[1]]
+
+
+def created_at(text: str) -> float:
+    """Podman's RFC 3339 time (nanoseconds, Z) as a Unix time; 0.0 when unreadable, which
+    counts as old."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", str(text))
+    if not m:
+        return 0.0
+    stamp = m.group(1) + "." + (m.group(2) or "0")[:6].ljust(6, "0") + ("+00:00" if m.group(3) == "Z" else m.group(3))
+    return datetime.datetime.fromisoformat(stamp).timestamp()

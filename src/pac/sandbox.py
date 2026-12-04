@@ -436,12 +436,16 @@ class Sandbox:
                 time.sleep(REMOVE_RETRY_SECONDS)
 
     def reap(self) -> list[str]:
-        """Remove every sandbox container left behind (the worker died mid-check). At start.
-        Tries every one; raises SandboxError naming those it could not remove."""
-        done = self._podman("ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={LABEL}=1")
+        """Remove every check container left behind (the worker died mid-check). At start.
+        Attempts' containers and proxies carry the same label but are not checks: they may be
+        live, and pac.attempt.reap_abandoned decides about them. Tries every one; raises
+        SandboxError naming those it could not remove."""
+        done = self._podman("ps", "--all", "--no-trunc", "--filter", f"label={LABEL}=1",
+                            "--format", '{{.ID}} {{index .Labels "pac.kind"}}')
         if done.returncode != 0:
             raise RuntimeError(f"podman ps failed: {done.stderr.strip() or done.stdout.strip()}")
-        ids = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+        ids = [line.split()[0] for line in done.stdout.splitlines()
+               if line.strip() and not (line.split()[1:2] or [""])[0].startswith("attempt")]
         failed = []
         for cid in ids:
             try:

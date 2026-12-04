@@ -234,11 +234,13 @@ def test_cancellation_removes_the_container(sb, home, workdir, monkeypatch):
     assert calls(home)[-1][-1] == "pac-sandbox-abc123-implement-0" and calls(home)[-1][0] == "rm"
 
 
-def test_reap_removes_every_leftover(sb, home):
-    (home / "ps.txt").write_text("aaa\nbbb\n")
-    assert sb.reap() == ["aaa", "bbb"]
-    assert [c[-1] for c in calls(home) if c[0] == "rm"] == ["aaa", "bbb"]
-    assert calls(home)[0][:5] == ["ps", "--all", "--quiet", "--no-trunc", "--filter"]
+def test_reap_removes_every_leftover_check_and_no_attempt(sb, home):
+    """Attempts' containers and proxies share the label but may be live: they are
+    pac.attempt.reap_abandoned's to decide. A check container has no pac.kind (<no value>)."""
+    (home / "ps.txt").write_text("aaa <no value>\nbbb attempt\nccc attempt-proxy\nddd\n")
+    assert sb.reap() == ["aaa", "ddd"]
+    assert [c[-1] for c in calls(home) if c[0] == "rm"] == ["aaa", "ddd"]
+    assert calls(home)[0][:4] == ["ps", "--all", "--no-trunc", "--filter"]
     assert "label=pac.sandbox=1" in calls(home)[0]
 
 

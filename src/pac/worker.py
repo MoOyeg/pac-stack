@@ -26,9 +26,10 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from pac import activities
+from pac.attempt import reap_abandoned
 from pac.config import CONTROL_QUEUE, SANDBOX_QUEUE, load_apps, load_routes
 from pac.router import Router
-from pac.sandbox import Sandbox
+from pac.sandbox import Sandbox, SandboxError
 from pac.workflows import Attempt, Intake, WorkItemRun
 
 log = logging.getLogger("pac.worker")
@@ -107,8 +108,16 @@ async def sandbox(routes):
     client = await Client.connect(routes.temporal_address, namespace=routes.namespace)
     activities.configure_sandbox(sb)
     left = sb.reap()  # containers of checks the previous worker didn't live to finish
-    log.info("sandbox worker on %s: image %s, %s, %d at once; removed %d leftover container(s)",
-             SANDBOX_QUEUE, sb.image, sb.isolation(), sb.concurrency, len(left))
+    # Abandoned attempts' containers, networks and proxies; a live attempt's are kept.
+    # Not a reason to stop checks: what could not be removed is named, and tried again next start.
+    try:
+        abandoned = reap_abandoned(sb)
+    except SandboxError as exc:
+        log.error("startup cleanup of abandoned attempts: %s", exc)
+        abandoned = []
+    log.info("sandbox worker on %s: image %s, %s, %d at once; removed %d leftover container(s) and %d "
+             "abandoned attempt resource(s)", SANDBOX_QUEUE, sb.image, sb.isolation(), sb.concurrency, len(left),
+             len(abandoned))
     worker = Worker(client, task_queue=SANDBOX_QUEUE, activities=activities.SANDBOX_ACTIVITIES,
                     activity_executor=ThreadPoolExecutor(sb.concurrency), max_concurrent_activities=sb.concurrency)
     await worker.run()

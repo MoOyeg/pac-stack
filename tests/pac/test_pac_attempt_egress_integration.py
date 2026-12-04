@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 import test_pac_sandbox_integration as base
 
 from pac import attempt, attempt_egress, hostblock
+from pac.config import load_routes
 
 make, podman, runs = base.make, base.podman, base.runs
 PROXY_IMAGE = os.environ.get("PAC_EGRESS_PROXY_IMAGE", "localhost/pac-stack/pac:latest")
@@ -135,9 +136,28 @@ def drops() -> int:
 
 
 def test_a_networked_attempt_reaches_only_its_allowlist_through_its_proxy(runs, tmp_path, outbound, host_listener):
-    sb = make(runs, image=PROXY_IMAGE, attempt_hostblock_required=True)
     config = attempt_egress.EgressConfig(image=PROXY_IMAGE, outbound_network=outbound,
                                          allow={"claude": frozenset({ALLOWED})})
+    check_networked_attempt(config, runs, tmp_path, host_listener)
+
+
+def test_the_deployed_settings_give_the_same_boundary(runs, tmp_path, host_listener):
+    """sandbox.attempt_egress as the deployer rendered it (pac_attempt_egress: true, with
+    claude allowed example.com): its outbound network and image."""
+    path = os.environ.get("PAC_DEPLOYED_ROUTES", "")
+    if not path:
+        pytest.skip("set PAC_DEPLOYED_ROUTES to the deployed routes.yaml")
+    config = attempt_egress.EgressConfig.from_routes(load_routes(path))
+    if config is None or ALLOWED not in config.allow.get("claude", ()):
+        pytest.skip(f"the deployment has no attempt egress allowing claude {ALLOWED}")
+    out = json.loads(podman("network", "inspect", config.outbound_network).stdout)[0]
+    assert (out["internal"], out["options"].get("isolate"), out["labels"].get("pac.kind")) == \
+        (False, "strict", "attempt-egress-out")
+    check_networked_attempt(config, runs, tmp_path, host_listener)
+
+
+def check_networked_attempt(config, runs, tmp_path, host_listener):
+    sb = make(runs, image=PROXY_IMAGE, attempt_hostblock_required=True)
     egress = attempt_egress.AttemptEgress(sb, config)
     launcher = attempt.AttemptLauncher(sb, PROXY_IMAGE, egress=egress)
     spec = attempt.AttemptSpec(run_id="run1", stage="implement", role="implementer", cli="claude", model="m",

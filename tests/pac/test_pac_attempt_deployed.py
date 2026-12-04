@@ -86,8 +86,12 @@ def test_the_launcher_takes_the_deployers_settings(tmp_path):
     container_engine_t. And the template still has exactly the keys rendered here."""
     template = (ROOT / "ansible/roles/pac/templates/routes.yaml.j2").read_text()
     block = template.split("\nsandbox:\n", 1)[1].split("\nsearch_attributes:", 1)[0]
-    keys = {m.group(1) for m in re.finditer(r"^  ([a-z_]+):", block, re.MULTILINE)} - {"host_exposure_acknowledged"}
+    keys = {m.group(1) for m in re.finditer(r"^  ([a-z_]+):", block, re.MULTILINE)} - {"host_exposure_acknowledged",
+                                                                                     "attempt_egress"}
     assert keys == set(RENDERED_SANDBOX)
+    # Attempt egress is rendered only when the deployer's flag is on (off by default).
+    assert "{% if pac_attempt_egress | bool %}\n  # Each attempt's own network" in block
+    assert "pac_attempt_egress: false" in (ROOT / "ansible/roles/common/defaults/main.yml").read_text()
     assert 'user: "2001:2000"' in block and "cgroup_parent: pac-agents.slice" in block
     routes = tmp_path / "routes.yaml"
     routes.write_text(yaml.safe_dump({"temporal": {"address": "t:7233", "namespace": "default"},
