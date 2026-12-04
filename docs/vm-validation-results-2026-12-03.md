@@ -26,6 +26,7 @@ The branch is `phase2-attempt-launcher`, from `main` at `adb516e`. The VM ran th
 | **`762a22c`** | the deployed-shape test's stand-in answers as each CLI would | **stage 2.10 (passed); redeploy and stage 1 again**; snapshot `pass-762a22c` |
 | `8fd79f6` | `pac.hostblock`; the DNS fixture, trap and capture; R13; R11-link-local (`a5ea43e`, `19ce39f`, `8fd79f6`) | egress runs E (no block) and F (`--host-block`) |
 | **`8cf6b50`** | pac.egress resolves through the fixture; R10-split-mismatch | **egress run G (`--host-block`), the reported comparison** |
+| **`53c1bb1`** | the deployed host block: `pac-attempt-hostblock.service` and the launcher's preflight | **stage 2.11: deploy, tamper checks, reboot, stage 2.10 again** |
 
 Each harness run writes `git rev-parse HEAD` into its `results.json`.
 
@@ -35,9 +36,10 @@ Each harness run writes `git rev-parse HEAD` into its `results.json`.
 |---|---|
 | 1 (checks, deployed `b4deb64`) | **passed**: 1.2 46/46; 1.4 the injected `mounts.conf` entry refused with exit 126, no container left; 1.5 46/46 |
 | 1 again (deployed `762a22c`, with the guard change) | **passed**: redeploy `failed=0`; 1.2 46/46; 1.4 refused with exit 126, no container left; 1.5 46/46 |
-| 2.4 egress comparison (run G, `8cf6b50`) | **conclusive for both.** Every control passed. `pac.egress` 41/41. Squid 40/41: it **forwards a ClientHello with no server name** to the CONNECT host (R8, 1535 bytes seen leaving the proxy). Both connect only to the address they approved when the name's DNS answer changes (R13 at 0, 3 and 10 s). The decision is recorded below, not taken |
+| 2.4 egress comparison (run G, `8cf6b50`) | **conclusive for both.** Every control passed. `pac.egress` 41/41. Squid 40/41: it **forwards a ClientHello with no server name** to the CONNECT host (R8, 1535 bytes seen leaving the proxy). Both connect only to the address they approved when the name's DNS answer changes (R13 at 0, 3 and 10 s). The owner chose `pac.egress` on this evidence (below) |
 | 2.5 attempt network | aardvark-dns answers no external name; nothing outside the attempt's network is routed. **Without a block, the host answers an attempt at the gateway address, at `host.containers.internal` and at the bridge's IPv6 link-local address**, for both candidates (runs D, E). **With `pac.hostblock` all three fail and every control and R1 still pass** (runs F, G) |
 | 2.10 attempt launcher under root Podman | **passed at `762a22c`: 41 passed, 0 failed.** None of `test_pac_attempt_deployed.py` skipped. Two skips, both in `test_pac_sandbox_integration.py` and both environmental (below). It found a real guard defect first, fixed in `55bd0f9` |
+| 2.11 the deployed host block (`53c1bb1`) | **passed**: deploy `failed=0`, the deployer's own check passed; altering or deleting the table fails the check; after a reboot nftables, firewalld and the host block are active, the table is in place, `dns_gateways` is empty and the check passes; stage 2.10 again **44 passed, 0 failed**; with the table deleted, a deployed launch is refused before any container is created |
 | flake check | `test_pac_route_dispatch.py`: 1 failure in 3 at `762a22c` and 1 in 3 at `adb516e`, different tests, each `RPCError: Timeout expired`. Pre-existing, unrelated to this slice |
 
 ## Stage 1 at `b4deb64`
@@ -260,7 +262,7 @@ weakness. The security property is that a split hello **for another name** is no
 ### What the run records for the decision
 
 The harness's report line for run G is **"Recommended from this run: pac.egress, only for
-R8-no-sni, which Squid failed."** It is the harness's reading. **No proxy has been chosen.**
+R8-no-sni, which Squid failed."** It is the harness's reading. **The owner chose `pac.egress` after this run.**
 The evidence:
 - Squid met every other requirement in the run, rebinding included;
 - `pac.egress` met all of them;
@@ -350,12 +352,65 @@ is the pre-existing Temporal test-server timeout recorded in the
 [2026-11-30 results](vm-validation-results-2026-11-30.md#stage-3-follow-up-at-d8c9aaf), not
 something this slice introduced.
 
+## Stage 2.11: the deployed host block (`53c1bb1`)
+
+Run 2026-12-04 01:33–01:36 UTC on the same VM, after the follow-up runs above. The branch
+came over as a bundle (`sha256 f5366496…6b1f`, checked on both ends) and was checked out at
+`53c1bb1`.
+
+**Change to the VM for the test.** `nftables.service` was disabled on the Fedora Cloud image,
+and its `/etc/sysconfig/nftables.conf` holds no rules. It was enabled so the reboot would start
+nftables, firewalld and the host block together. firewalld was enabled but had not run since
+the deployer installed it; this reboot was its first start.
+
+- **Deploy.** `./deploy.sh`: `ok=125 changed=9 failed=0`. The deployer installed the unit and
+  the helper, started the service, and its "Verify the live attempt host block" task passed.
+- **nftables 1.1.6.** The VM runs nftables 1.1.6; the development machine runs 1.0.9. The
+  verifier compares `nft -s -t -y` output line by line, and the VM's output matched it with no
+  change. No structural comparison was needed.
+- **Tampering.** An `accept` rule for `pac-at-*` inserted before the drop: the check fails
+  ("differs from the required policy"). The table deleted: the check fails. After each,
+  `systemctl restart pac-attempt-hostblock` restores it and the check passes.
+- **Reboot.** After `systemctl reboot`:
+  - `nftables`, `firewalld` and `pac-attempt-hostblock` are all active. The host block
+    started after both (by monotonic start time).
+  - `nft list tables`: `pac_attempt_hostblock`, `firewalld`, `netavark`. Neither firewalld
+    nor nftables removed the PAC table.
+  - `dns_gateways` is empty.
+  - `hostblock.py check` exits 0. Every stack container came back up.
+- **Stage 2.10 again, with the host block deployed.** 44 passed, 2 skipped, 0 failed. The
+  same two environmental skips as at `762a22c`. The deployed routes set
+  `attempt_hostblock_required: true`, so every deployed-shape launch ran the preflight
+  against the live table.
+- **The gate.** With the table deleted, `test_an_implementer_in_the_deployments_shape` fails
+  with `attempt host block preflight failed`. No attempt container was created. The table was
+  then restored and checked.
+
+What it does not show: attempts still use `--network none`, so no `pac-at-*` bridge existed
+and no packet reached the drop rule here. That was shown in the harness runs F and G.
+
+**Evidence:** `results/pac-vm-evidence-20261204T013627Z.tgz` (sha256 `9f94592a…e140`, in the
+ignored `results/` directory): the deploy log, the pre-reboot, tamper, post-reboot and gate
+records, and the stage 2.10 log and JUnit XML.
+
+### Required when attempts get networks
+
+The launcher, on the Podman host, will:
+- create each attempt's bridge with a name under `BRIDGE_PREFIX` (`pac-at-`);
+- inspect the network Podman actually created for its bridge name and IPv4 gateway;
+- add that bridge and gateway pair to `dns_gateways` before the launch, and remove it at
+  teardown;
+- in the launch preflight, verify that exact pair is in the set as well as the table.
+
+Registration happens as each network is provisioned, so the boot service always starts with
+an empty set.
+
 ## Not covered here
 
-- Deploying `pac.hostblock`: the harness applies it for a run. The deployment applies it when
-  attempt networks exist, with a check that it is in place before an attempt starts.
-- A Squid configuration that refuses a ClientHello without SNI (R8).
-- The proxy choice itself.
+- The per-attempt network and `pac.egress` proxy wiring, with the bridge and gateway
+  registration above.
+- A Squid configuration that refuses a ClientHello without SNI (R8). The owner chose
+  `pac.egress` without testing one.
 - `run_agent` is **unchanged**. It still runs the CLI in the agent worker; the attempt launcher
   is not wired. Selected-account login (step 5) is still blocked on the account layout.
 - Codex's own bubblewrap sandbox inside an attempt container: no Codex CLI ran.
