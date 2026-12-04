@@ -108,7 +108,8 @@ def test_a_restart_removes_only_abandoned_attempts(runs, tmp_path):
 
         # The launcher that owned the live attempt restarts: its previous instance's attempt is
         # abandoned now (nothing supervises it), running or not. The young path has no owner.
-        removed = attempt.AttemptLauncher(sb, PROXY_IMAGE, owner="t-other").reap()
+        with attempt.LauncherLock("t-other", directory=tmp_path).acquire() as ownership:
+            removed = attempt.AttemptLauncher(sb, PROXY_IMAGE, ownership=ownership).reap()
         assert set(removed) == {c["live"], paths["live"].network, paths["live"].proxy}, removed
         assert exists("network", paths["young"].network) and exists("network", foreign_net)
     finally:

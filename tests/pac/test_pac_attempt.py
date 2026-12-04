@@ -129,6 +129,14 @@ def test_an_attempt_runs_and_is_classified_as_run_agents_is(sb, home, workdir):
     assert (same.status, same.message) == (result.status, result.message)
 
 
+def test_owned_launcher_cannot_touch_podman_without_the_lock(sb, home, workdir, tmp_path):
+    lock = attempt.LauncherLock(directory=tmp_path)
+    launcher = attempt.AttemptLauncher(sb, "stub-image", ownership=lock)
+    with pytest.raises(sandbox.SandboxError, match="is not held"):
+        launcher.run(spec(workdir))
+    assert calls(home) == []
+
+
 @pytest.mark.parametrize("rules", [
     "",
     'chain input {\n type filter hook input priority -10; policy accept;\n iifname "pac-at-*" counter drop\n}',

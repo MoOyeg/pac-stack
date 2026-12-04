@@ -1,7 +1,7 @@
 # Phase 2: where the attempt launcher runs
 
-*Decided 2026-12-04. Nothing here is implemented yet. The ownership lock comes first, before
-any launcher is deployed. Phase 2 stays open.*
+*Decided 2026-12-04. The ownership lock is implemented. The host-side launcher service
+and its sockets are pending. Phase 2 stays open.*
 
 ## Decision
 
@@ -32,10 +32,9 @@ The rejected option, one launcher service per pool, is summarised at the end.
   retries the activity on its own.
 - Every agent worker runs as uid 2001 (`pac-agent.container.j2`), so the caller's uid cannot
   tell pools apart. The socket path and the caller's cgroup can.
-- `pac.attempt.reap_abandoned` (VM stage 2.13) treats "an earlier instance of my owner" as
-  abandoned. That is sound only if two processes with the same owner can never run at once,
-  and nothing enforces that yet. **A stable owner name helps locate resources. It does not
-  prove that an attempt is safe to reap.** The ownership lock below is the proof.
+- VM stage 2.13 used labels alone to identify an earlier instance's resources. The current
+  `pac.attempt.reap_abandoned` requires the current process to hold the owner's exclusive
+  lock before treating a previous instance's resources as orphaned.
 
 ## Who can request a launch
 
@@ -86,7 +85,9 @@ A version 1 caller is unaffected by version 2.
 
 ## The ownership lock
 
-This is implemented first, before the launcher is deployed.
+`pac.attempt.LauncherLock.acquire()` provides the lock. The service will keep this context
+open from before startup reaping through shutdown and pass the acquired lock to
+`AttemptLauncher`. Owned launches and previous-instance reaping require the lock.
 
 The launcher's owner is `pac-launcher`. Its lock file is `/run/pac-launcher/pac-launcher.lock`.
 
@@ -103,9 +104,11 @@ The launcher's owner is `pac-launcher`. Its lock file is `/run/pac-launcher/pac-
   every attempt left behind is an orphan.
 
 **Children never inherit the lock.**
-- The descriptor is opened `O_CLOEXEC`. Python's default is non-inheritable, and the code
-  asserts it.
+- The descriptor is opened `O_CLOEXEC`. The launcher refuses an inheritable descriptor,
+  including under `python -O`.
 - It is never passed in `pass_fds`.
+- The launcher must avoid fork-without-exec while holding the lock. A forked child keeps
+  the descriptor until it closes it or execs.
 - An `flock` belongs to the open file description. A child that inherited it would keep the
   lock alive after the launcher died, for example a `podman run` client or conmon. The next
   instance would then wait forever, or, worse, a stale holder would vouch for dead attempts.
@@ -189,16 +192,11 @@ From [the VM results](vm-validation-results-2026-12-03.md#stage-213-deployment-w
 
 ## Next
 
-1. **The ownership lock**, tested:
-   - two instances;
-   - a kill -9;
-   - a child process that must not hold it;
-   - the inode unchanged across restarts.
-
-   `reap_abandoned` treats an earlier instance as abandoned only once this instance holds
-   the lock.
-2. The launcher service, its per-pool sockets, and the version 1 protocol.
-3. `run_agent` calling it.
+1. The launcher service, its per-pool sockets, and the version 1 protocol. Keep the lock
+   directory across service restarts and finish startup reaping before opening sockets.
+   Coordinate sandbox startup cleanup with launcher ownership so it preserves an exited
+   attempt while its live launcher is still collecting the result.
+2. `run_agent` calling it.
 
 Still waiting on other things:
 - per-CLI allowlists and credential refresh, which need disposable accounts;

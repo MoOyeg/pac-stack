@@ -29,10 +29,10 @@ What an attempt's container is, built by pac.sandbox.Sandbox like a check's:
 
 Startup cleanup (reap_abandoned) removes an abandoned attempt's container, network and proxy,
 and nothing else: only resources PAC labelled and named as an attempt's, and never one of a
-live attempt. A launcher labels what it makes with its owner (the stable name of its worker:
-one launcher per owner at a time) and its instance (new for each process). Abandoned means:
-  - made by an earlier instance of this launcher's owner: that process is gone, so nothing
-    supervises the attempt any more and Temporal retries it;
+live attempt. A launcher holding its ownership lock labels what it makes with its stable
+owner name and its current instance ID. Abandoned means:
+  - made by an earlier instance of this launcher's owner, proven by holding that owner's
+    exclusive lock. The old attempt has no supervisor and Temporal does not retry it;
   - or an attempt container that is not running, or a network or proxy whose attempt
     container is not running, older than PROVISION_GRACE (younger may still be starting).
 A running attempt of another owner, or a young one, is live and kept.
@@ -50,12 +50,17 @@ test_pac_attempt_integration.py (the boundary, with a real Podman).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
+import os
 import re
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from pac import agent as pac_agent
 from pac import attempt_egress, hostblock
@@ -81,6 +86,8 @@ ACCOUNT_HOME_ENV = frozenset({"CODEX_HOME", "CLAUDE_CONFIG_DIR"})
 SELINUX_TYPES = frozenset({"container_engine_t"})
 DEFAULT_SELINUX = {"codex": "container_engine_t"}
 OWNER_LABEL, INSTANCE_LABEL = "pac.owner", "pac.instance"
+LOCK_DIR = Path("/run/pac-launcher")
+LAUNCHER_OWNER = "pac-launcher"
 PROVISION_GRACE = 120.0  # seconds: a younger attempt resource may still be starting
 STDOUT_LIMIT = 8 * 2**20  # characters of the CLI's stdout kept (its JSON result is at the end)
 STDERR_LIMIT = 256 * 2**10
@@ -119,6 +126,61 @@ class AttemptSpec:
                    environment=dict(params.environment))
 
 
+class LauncherLock:
+    """An owner's exclusive lock, held for the lifetime of a launcher service.
+
+    The service must preserve the lock directory across restarts. This class opens the
+    same inode on every start and closes its descriptor on exit.
+
+    While holding the lock, the launcher may spawn children that exec. A child that
+    forks without exec retains the descriptor and can keep the lock alive.
+    """
+
+    def __init__(self, owner: str = LAUNCHER_OWNER, *, directory: Path = LOCK_DIR):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", owner):
+            raise ValueError(f"not an owner name: {owner!r}")
+        self._owner = owner
+        self.path = directory / f"{owner}.lock"
+        self._holder: tuple[int, str] | None = None
+
+    @contextmanager
+    def acquire(self) -> Iterator[LauncherLock]:
+        """Take the lock without waiting and publish a fresh instance ID under it."""
+        try:
+            self.path.parent.mkdir(mode=0o700, exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise SandboxError(f"cannot open launcher lock {self.path}: {exc}") from exc
+        with os.fdopen(fd, "r+", encoding="ascii") as lock:
+            if os.get_inheritable(fd):
+                raise SandboxError(f"launcher lock {self.path} must be close-on-exec")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SandboxError(f"launcher lock {self.path} is already held") from exc
+            except OSError as exc:
+                raise SandboxError(f"cannot take launcher lock {self.path}: {exc}") from exc
+            instance = uuid.uuid4().hex
+            try:
+                lock.truncate(0)
+                lock.write(instance + "\n")
+                lock.flush()
+            except OSError as exc:
+                raise SandboxError(f"cannot write launcher lock {self.path}: {exc}") from exc
+            self._holder = (os.getpid(), instance)
+            try:
+                yield self
+            finally:
+                self._holder = None
+
+    def identity(self) -> tuple[str, str]:
+        """Return the label pair only while this process holds the lock."""
+        holder = self._holder
+        if holder is None or holder[0] != os.getpid():
+            raise SandboxError(f"launcher lock {self.path} is not held by this process")
+        return self._owner, holder[1]
+
+
 class AttemptLauncher:
     """Runs attempts in containers, on a Sandbox's settings (its runs directory, user, limits,
     slice, Podman). `image` is the agent image (the CLIs); the check image is the Sandbox's.
@@ -126,7 +188,7 @@ class AttemptLauncher:
 
     def __init__(self, sandbox: Sandbox, image: str, *, network: str = "none",
                  selinux_types: dict[str, str] | None = None, egress: attempt_egress.AttemptEgress | None = None,
-                 owner: str = ""):
+                 ownership: LauncherLock | None = None):
         if network != "none":
             raise ValueError(f"attempt network {network!r}: none, or a per-attempt network through egress")
         if egress is not None and not sandbox.attempt_hostblock_required:
@@ -139,17 +201,18 @@ class AttemptLauncher:
             raise ValueError(f"attempt SELinux types may only be {sorted(SELINUX_TYPES)}, not {bad}")
         self.sandbox, self.image, self.network, self.selinux_types = sandbox, image, network, types
         self.egress = egress
-        if owner and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", owner):
-            raise ValueError(f"not an owner name: {owner!r}")
-        self.owner, self.instance = owner, uuid.uuid4().hex[:16]
+        self._ownership = ownership
 
     def labels(self) -> tuple[str, ...]:
         """The launcher's own labels, on everything it makes for an attempt."""
-        return (f"{OWNER_LABEL}={self.owner}", f"{INSTANCE_LABEL}={self.instance}") if self.owner else ()
+        if self._ownership is None:
+            return ()
+        owner, instance = self._ownership.identity()
+        return f"{OWNER_LABEL}={owner}", f"{INSTANCE_LABEL}={instance}"
 
     def reap(self) -> list[str]:
         """At the launcher's start: remove what abandoned attempts left (reap_abandoned)."""
-        return reap_abandoned(self.sandbox, owner=self.owner, instance=self.instance)
+        return reap_abandoned(self.sandbox, ownership=self._ownership)
 
     @staticmethod
     def container_name(spec: AttemptSpec) -> str:
@@ -193,12 +256,13 @@ class AttemptLauncher:
         the budget (the checkout's size, the free-space floor) removes it and returns the
         classified result. SandboxError when the checkout can't be mounted safely or the
         container could not be removed. command: the CLI's command (tests); default command()."""
+        labels = self.labels()  # an owned launcher must hold its lock before it touches Podman
         name = self.container_name(spec)
         self.sandbox.remove_for_sure(name)  # an earlier try's container: it must be gone first
         command = list(command) if command is not None else self.command(spec)
         if self.egress is None:
             return self._run(spec, name, command, None, heartbeat, log_path, budget)
-        path = self.egress.provision(name, spec.run_id, spec.cli, labels=self.labels())
+        path = self.egress.provision(name, spec.run_id, spec.cli, labels=labels)
         try:
             result = self._run(spec, name, command, path, heartbeat, log_path, budget)
         except BaseException:
@@ -260,13 +324,16 @@ def _containers(sandbox: Sandbox) -> list[dict]:
     return out
 
 
-def reap_abandoned(sandbox: Sandbox, *, owner: str = "", instance: str = "", grace: float = PROVISION_GRACE,
+def reap_abandoned(sandbox: Sandbox, *, ownership: LauncherLock | None = None, grace: float = PROVISION_GRACE,
                    now=time.time) -> list[str]:
     """Remove what abandoned attempts left (the module's docstring says which are), and keep
     every other resource. Returns the names removed; SandboxError naming any that could not
-    be. With no owner (the sandbox worker at its start) only the age and state rules apply."""
+    be. Without an ownership lock (the sandbox worker at its start) only age and state apply."""
+    owner, instance = ownership.identity() if ownership is not None else (None, None)
+
     def previous(labels):
-        return bool(owner) and labels.get(OWNER_LABEL) == owner and labels.get(INSTANCE_LABEL) != instance
+        resource_instance = labels.get(INSTANCE_LABEL)
+        return owner is not None and labels.get(OWNER_LABEL) == owner and resource_instance not in (None, "", instance)
 
     def old(created):
         return now() - created > grace

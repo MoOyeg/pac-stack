@@ -120,16 +120,34 @@ def test_only_what_pac_labelled_and_named_as_an_attempts_is_touched():
     assert len(fake.containers) == 4 and len(fake.networks) == 2
 
 
-def test_a_restarted_launcher_removes_its_previous_instances_attempts_even_running():
+def test_a_restarted_launcher_removes_its_previous_instances_attempts_even_running(tmp_path):
     fake = FakePodman()
-    for run, owner, instance in (("a", "w1", "old"), ("b", "w1", "new"), ("c", "w2", "other")):
-        container = f"pac-attempt-{run}-implement"
-        fake.container(container, "attempt", **{"pac.owner": owner, "pac.instance": instance})
-        fake.path(container, **{"pac.owner": owner, "pac.instance": instance})
-    removed = reap(fake, owner="w1", instance="new")
+    lock = attempt.LauncherLock("w1", directory=tmp_path)
+    with lock.acquire():
+        _, prior = lock.identity()
+    with lock.acquire():
+        _, current = lock.identity()
+        for run, owner, instance in (("a", "w1", prior), ("b", "w1", current), ("c", "w2", "other")):
+            container = f"pac-attempt-{run}-implement"
+            labels = {"pac.owner": owner, "pac.instance": instance}
+            fake.container(container, "attempt", created=YOUNG, **labels)
+            fake.path(container, created=YOUNG, **labels)
+        removed = reap(fake, ownership=lock)
     net_a, _bridge, proxy_a = attempt_egress.names("pac-attempt-a-implement")
     assert set(removed) == {"pac-attempt-a-implement", proxy_a, net_a}
     assert {"pac-attempt-b-implement", "pac-attempt-c-implement"} <= set(fake.containers)
+
+
+def test_reaping_by_owner_requires_the_currently_held_lock(tmp_path):
+    fake = FakePodman()
+    lock = attempt.LauncherLock("w1", directory=tmp_path)
+    launcher = attempt.AttemptLauncher(fake, "img", ownership=lock)
+    with lock.acquire():
+        assert launcher.reap() == []
+    fake.calls.clear()
+    with pytest.raises(sandbox.SandboxError, match="is not held"):
+        launcher.reap()
+    assert fake.calls == []
 
 
 def test_without_an_owner_no_running_attempt_is_removed():
@@ -157,8 +175,10 @@ def test_created_times_are_read_as_podman_writes_them():
 
 def test_the_launcher_labels_what_it_makes_with_its_owner_and_instance(tmp_path):
     sb = sandbox.Sandbox(image="i", runs_dir=str(tmp_path), runs_host_dir="/srv/runs")
-    one, two = attempt.AttemptLauncher(sb, "img", owner="w1"), attempt.AttemptLauncher(sb, "img", owner="w1")
-    assert one.labels()[0] == "pac.owner=w1" and one.instance != two.instance
+    lock = attempt.LauncherLock("w1", directory=tmp_path)
+    with lock.acquire():
+        launcher = attempt.AttemptLauncher(sb, "img", ownership=lock)
+        assert launcher.labels() == ("pac.owner=w1", f"pac.instance={lock.identity()[1]}")
     assert attempt.AttemptLauncher(sb, "img").labels() == ()
     with pytest.raises(ValueError, match="owner"):
-        attempt.AttemptLauncher(sb, "img", owner="a b")
+        attempt.LauncherLock("a b", directory=tmp_path)
