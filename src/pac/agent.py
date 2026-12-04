@@ -308,6 +308,11 @@ def run(cli: str, model: str, prompt: str, workdir: str, env: dict, timeout: int
                    timed_out=timed_out, exceeded=exceeded, left=left, log_path=log_path)
 
 
+def log_text(command: list[str], stdout: str, stderr: str) -> str:
+    """An attempt's log, as run_agent writes it next to the run (logs/<stage>.log)."""
+    return f"$ {' '.join(command[:8])} …\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n"
+
+
 def outcome(cli: str, command: list[str], stdout: str, stderr: str, returncode: int, seconds: float, *,
             timed_out: bool = False, exceeded: str = "", left: int = 0, log_path: str | None = None,
             note: str = "") -> Result:
@@ -316,7 +321,7 @@ def outcome(cli: str, command: list[str], stdout: str, stderr: str, returncode: 
     note: the runtime's own words on why the CLI never ran (a container that could not start)."""
     if log_path:
         with open(log_path, "w") as log:
-            log.write(f"$ {' '.join(command[:8])} …\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
+            log.write(log_text(command, stdout, stderr))
     message = final_message(cli, stdout) or ""
     clean = returncode == 0 and bool(message) and not reported_error(cli, stdout)
     status, detail = classify(stdout, stderr, returncode, timed_out, clean)

@@ -1,0 +1,9 @@
+# A stand-in for the agent CLIs, to validate the attempt launcher without accounts
+# (tests/pac/test_pac_launcher_integration.py). Built on the pac image: python3 and /bin/sh.
+#   podman build -t localhost/pac-test/standin-cli:latest tests/pac/fixtures/standin-cli
+FROM localhost/pac-stack/pac:latest
+USER root
+COPY standin.py /opt/pac-cli/bin/codex
+COPY standin.py /opt/pac-cli/bin/claude
+RUN chmod 0755 /opt/pac-cli/bin/codex /opt/pac-cli/bin/claude
+USER pac

@@ -302,6 +302,47 @@
   loop_control:
     loop_var: unit_path
 
+# ---- The attempt launcher (pac_attempt_launcher; run_agent does not call it yet) -------------
+- name: The attempt launcher's runtime directories (tmpfiles.d, so they outlive its restarts)
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/pac-launcher.conf
+    mode: "0644"
+    content: |
+      # Managed by pac-stack. The launcher's ownership lock lives in /run/pac-launcher and must
+      # keep its inode across the launcher's restarts; each pool's socket directory is mounted
+      # into that pool's agent worker only.
+      d /run/pac-launcher 0700 root root -
+      d /run/pac-launcher/pools 0700 root root -
+      {% for route in pac_routes | pac_pools %}
+      d /run/pac-launcher/pools/{{ route | replace('/', '-') }} 0750 root 2000 -
+      {% endfor %}
+  when: pac_attempt_launcher | bool
+
+- name: Create them
+  ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/pac-launcher.conf
+  changed_when: false
+  when: pac_attempt_launcher | bool
+
+- name: The attempt launcher
+  ansible.builtin.template:
+    src: pac-launcher.container.j2
+    dest: /etc/containers/systemd/pac-launcher.container
+    mode: "0644"
+  register: pac_launcher_unit
+  when: pac_attempt_launcher | bool
+
+- name: No attempt launcher while it is off
+  ansible.builtin.include_tasks: remove_unit.yml
+  vars:
+    unit_path: /etc/containers/systemd/pac-launcher.container
+  when: not (pac_attempt_launcher | bool)
+
+- name: No launcher runtime directories while it is off
+  ansible.builtin.file:
+    path: /etc/tmpfiles.d/pac-launcher.conf
+    state: absent
+  when: not (pac_attempt_launcher | bool)
+
 - name: Mirror sync timer
   ansible.builtin.copy:
     dest: /etc/systemd/system/pac-repo-sync.timer
@@ -403,6 +444,12 @@
   loop: "{{ pac_agent_units.results }}"
   loop_control:
     label: "{{ item.dest | basename }}"
+
+- name: Start the attempt launcher
+  ansible.builtin.systemd_service:
+    name: pac-launcher.service
+    state: "{{ 'restarted' if (pac_launcher_unit.changed or pac_built.changed or pac_routes_file.changed) else 'started' }}"
+  when: pac_attempt_launcher | bool
 
 - name: Intake schedule
   ansible.builtin.command: >-

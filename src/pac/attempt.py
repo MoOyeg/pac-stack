@@ -30,12 +30,16 @@ What an attempt's container is, built by pac.sandbox.Sandbox like a check's:
 Startup cleanup (reap_abandoned) removes an abandoned attempt's container, network and proxy,
 and nothing else: only resources PAC labelled and named as an attempt's, and never one of a
 live attempt. A launcher holding its ownership lock labels what it makes with its stable
-owner name and its current instance ID. Abandoned means:
-  - made by an earlier instance of this launcher's owner, proven by holding that owner's
-    exclusive lock. The old attempt has no supervisor and Temporal does not retry it;
-  - or an attempt container that is not running, or a network or proxy whose attempt
-    container is not running, older than PROVISION_GRACE (younger may still be starting).
-A running attempt of another owner, or a young one, is live and kept.
+owner name and its current instance ID. What an owner labelled is judged by that owner alone:
+  - a launcher holding its owner's exclusive lock removes what an earlier instance of that
+    owner made, running or not: the old attempt has no supervisor and Temporal does not retry
+    it. What its own instance made, and what another owner made, it keeps;
+  - without the lock (the sandbox worker at its start) an owned resource is kept, exited or
+    not: its launcher may be alive and still collecting the attempt's result, and if it is
+    not, the launcher's next start removes it.
+An unowned resource (made by no launcher with an ownership lock) is abandoned when it is an
+attempt container that is not running, or a network or proxy whose attempt container is not
+running, older than PROVISION_GRACE (younger may still be starting).
 
 A timeout, a cancellation and the attempt's budget remove the container, which ends every
 process the CLI started; so does a finished attempt, before its result counts. A container
@@ -250,21 +254,24 @@ class AttemptLauncher:
             security=(f"label=type:{selinux}",) if selinux else ())
 
     def run(self, spec: AttemptSpec, *, heartbeat=None, log_path: str | None = None,
-            budget: pac_agent.Budget | None = None, command: list[str] | None = None) -> pac_agent.Result:
+            budget: pac_agent.Budget | None = None, command: list[str] | None = None,
+            on_log=None) -> pac_agent.Result:
         """One attempt, to its end. heartbeat(elapsed) is called every few seconds; whatever it
         raises (the activity's cancellation) removes the container and propagates. A timeout or
         the budget (the checkout's size, the free-space floor) removes it and returns the
         classified result. SandboxError when the checkout can't be mounted safely or the
-        container could not be removed. command: the CLI's command (tests); default command()."""
+        container could not be removed. command: the CLI's command (tests); default command().
+        on_log(text): given the attempt's log, for a caller that writes it elsewhere (the launcher
+        service, which cannot write the runs directory)."""
         labels = self.labels()  # an owned launcher must hold its lock before it touches Podman
         name = self.container_name(spec)
         self.sandbox.remove_for_sure(name)  # an earlier try's container: it must be gone first
         command = list(command) if command is not None else self.command(spec)
         if self.egress is None:
-            return self._run(spec, name, command, None, heartbeat, log_path, budget)
+            return self._run(spec, name, command, None, heartbeat, log_path, budget, on_log)
         path = self.egress.provision(name, spec.run_id, spec.cli, labels=labels)
         try:
-            result = self._run(spec, name, command, path, heartbeat, log_path, budget)
+            result = self._run(spec, name, command, path, heartbeat, log_path, budget, on_log)
         except BaseException:
             try:
                 self.egress.teardown(name)
@@ -275,7 +282,7 @@ class AttemptLauncher:
         return result
 
     def _run(self, spec: AttemptSpec, name: str, command: list[str], path: attempt_egress.EgressPath | None,
-             heartbeat, log_path: str | None, budget: pac_agent.Budget | None) -> pac_agent.Result:
+             heartbeat, log_path: str | None, budget: pac_agent.Budget | None, on_log=None) -> pac_agent.Result:
         argv = self.argv(spec, name, command, path)
         stop = None
         if budget is not None:
@@ -303,6 +310,8 @@ class AttemptLauncher:
             elif done.code == EXIT_PODMAN and not done.out.strip():
                 note = "the attempt's container could not start (podman exit 125): " + \
                        " ".join(done.err.split())[-300:]
+        if on_log is not None:
+            on_log(pac_agent.log_text(command, done.out, done.err))
         return pac_agent.outcome(spec.cli, command, done.out, done.err, done.code, done.seconds,
                                  timed_out=done.timed_out, exceeded=done.stopped, log_path=log_path, note=note)
 
@@ -328,12 +337,16 @@ def reap_abandoned(sandbox: Sandbox, *, ownership: LauncherLock | None = None, g
                    now=time.time) -> list[str]:
     """Remove what abandoned attempts left (the module's docstring says which are), and keep
     every other resource. Returns the names removed; SandboxError naming any that could not
-    be. Without an ownership lock (the sandbox worker at its start) only age and state apply."""
+    be. Without an ownership lock (the sandbox worker at its start) only unowned resources are
+    judged, by age and state; owned ones wait for their owner's next start."""
     owner, instance = ownership.identity() if ownership is not None else (None, None)
 
     def previous(labels):
         resource_instance = labels.get(INSTANCE_LABEL)
         return owner is not None and labels.get(OWNER_LABEL) == owner and resource_instance not in (None, "", instance)
+
+    def owned(labels):  # judged by its owner's lock only: never by age or state
+        return bool(labels.get(OWNER_LABEL))
 
     def old(created):
         return now() - created > grace
@@ -356,12 +369,13 @@ def reap_abandoned(sandbox: Sandbox, *, ownership: LauncherLock | None = None, g
             failed.append(str(exc))
 
     for c in kind["attempt"]:
-        if previous(c["labels"]) or (not c["running"] and old(c["created"])):
+        if previous(c["labels"]) or (not owned(c["labels"]) and not c["running"] and old(c["created"])):
             remove(c["name"], sandbox.remove_for_sure)
         else:
             live.add(c["name"])
     for c in kind["attempt-proxy"]:
-        if previous(c["labels"]) or (c["labels"].get(attempt_egress.ATTEMPT_LABEL) not in live and old(c["created"])):
+        if previous(c["labels"]) or (not owned(c["labels"])
+                                     and c["labels"].get(attempt_egress.ATTEMPT_LABEL) not in live and old(c["created"])):
             remove(c["name"], sandbox.remove_for_sure)
 
     def remove_network(name):
@@ -371,7 +385,7 @@ def reap_abandoned(sandbox: Sandbox, *, ownership: LauncherLock | None = None, g
 
     for n in attempt_egress.attempt_networks(sandbox):
         labels = n.get("labels") or {}
-        if previous(labels) or (labels.get(attempt_egress.ATTEMPT_LABEL) not in live
+        if previous(labels) or (not owned(labels) and labels.get(attempt_egress.ATTEMPT_LABEL) not in live
                                 and old(attempt_egress.created_at(n.get("created", "")))):
             remove(n["name"], remove_network)
     if removed:

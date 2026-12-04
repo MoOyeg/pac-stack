@@ -156,6 +156,11 @@ pac_check_timeout: 1800                       # seconds per check
 pac_attempt_egress: false
 pac_attempt_egress_network: pac-attempt-egress  # an ordinary bridge (isolate=strict): the proxies' way out
 pac_attempt_egress_allow: {}                    # CLI -> names it may reach on 443, e.g. {codex: [chatgpt.com]}
+# The host-side attempt launcher (Phase 2, docs/phase2-launcher-placement.md): one service, one
+# Unix socket per pool, mounted into that pool's agent worker. OFF: run_agent doesn't call it
+# yet; turn it on only to validate it (a stand-in CLI on a disposable VM).
+pac_attempt_launcher: false
+pac_attempt_launcher_image: "{{ images.pac_agent }}"  # the attempts' image (the CLIs); a stand-in CLI's to validate
 # Tracker names, when an existing project uses different ones (pac.tracker.DEFAULT_*).
 pac_tracker: {}
 pac_mirror_sync_minutes: 10

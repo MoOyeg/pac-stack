@@ -1,0 +1,47 @@
+# Managed by pac-stack (pac_attempt_launcher). The host-side attempt launcher: each agent
+# attempt in a container of its own, requested over one Unix socket per pool (pac.launcher).
+# run_agent does not call it yet.
+[Unit]
+Description=PAC attempt launcher: one socket per pool (holds the Podman socket)
+After=network-online.target podman.socket pac-attempt-hostblock.service
+Requires=podman.socket
+
+[Container]
+ContainerName=pac-launcher
+Image={{ images.pac }}
+Volume={{ stack_etc }}/pac:/etc/pac:ro,z
+# The host's network, pids and cgroups: the launch preflight reads the host's nftables, and a
+# caller is identified by its cgroup on the host (pac-agent-<pool>.service), through its pid.
+Network=host
+PodmanArgs=--pid=host --cgroupns=host
+# The host's Podman API, root-equivalent, as the sandbox worker's. Unconfined (spc_t) for the
+# same reason: a confined container may not connect to Podman's socket. The attempts it
+# starts are confined as usual.
+Volume=/run/podman/podman.sock:/run/podman/podman.sock
+Environment=CONTAINER_HOST=unix:///run/podman/podman.sock
+SecurityLabelDisable=true
+# The ownership lock and the pools' socket directories (tmpfiles.d: kept across restarts, so
+# every instance locks the same inode).
+Volume=/run/pac-launcher:/run/pac-launcher
+# Read-only: checkouts are verified before Podman mounts them.
+Volume={{ stack_root }}/pac/runs:/var/lib/pac/runs:ro,z
+Environment=HOME=/tmp
+User=0
+Group=0
+DropCapability=all
+# NET_ADMIN: to list the host's nftables. CHOWN: the sockets go to the agents' group.
+AddCapability=CAP_NET_ADMIN CAP_CHOWN
+NoNewPrivileges=true
+ReadOnly=true
+Tmpfs=/tmp:rw,size=64m,mode=1777
+# Attempts in flight are ended (containers removed) on SIGTERM; give that time.
+StopTimeout=60
+Exec=python -m pac.launcher --routes /etc/pac/routes.yaml --attempt-image {{ pac_attempt_launcher_image }}
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

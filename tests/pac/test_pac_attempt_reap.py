@@ -138,6 +138,25 @@ def test_a_restarted_launcher_removes_its_previous_instances_attempts_even_runni
     assert {"pac-attempt-b-implement", "pac-attempt-c-implement"} <= set(fake.containers)
 
 
+def test_without_the_lock_an_owned_exited_attempt_is_kept_for_its_launcher(tmp_path):
+    """The race: a live launcher's attempt has just exited (created long ago) and the launcher
+    is still collecting its result when the sandbox worker restarts. The worker must leave it,
+    its proxy and its network; only the owner's next start judges them."""
+    fake = FakePodman()
+    labels = {"pac.owner": "w1", "pac.instance": "current"}
+    fake.container("pac-attempt-a-implement", "attempt", running=False, **labels)
+    net, proxy = fake.path("pac-attempt-a-implement", **labels)
+    assert reap(fake) == []
+    assert {"pac-attempt-a-implement", proxy} <= set(fake.containers) and net in fake.networks
+
+    # Another owner's launcher, holding its own lock, keeps them too: not its to judge.
+    with attempt.LauncherLock("w2", directory=tmp_path).acquire() as other:
+        assert reap(fake, ownership=other) == []
+    # The owner's next instance removes them.
+    with attempt.LauncherLock("w1", directory=tmp_path).acquire() as w1:
+        assert set(reap(fake, ownership=w1)) == {"pac-attempt-a-implement", proxy, net}
+
+
 def test_reaping_by_owner_requires_the_currently_held_lock(tmp_path):
     fake = FakePodman()
     lock = attempt.LauncherLock("w1", directory=tmp_path)
