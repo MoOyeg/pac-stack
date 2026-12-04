@@ -84,7 +84,7 @@ echo "RESOLV: $(grep -v '^#' /etc/resolv.conf | tr '\\n' ' ')"
 code=$(curl -sS -o /dev/null -w '%{{http_code}}' --max-time 30 https://{ALLOWED}/); echo "ALLOWED=$code rc=$?"
 curl -sS -o /dev/null --max-time 30 https://{OFF_LIST}/; echo "OFF_LIST rc=$?"
 curl -sS -o /dev/null --noproxy '*' --connect-timeout 5 --max-time 8 https://1.1.1.1/; echo "DIRECT rc=$?"
-curl -sS -o /dev/null --noproxy '*' -g --connect-timeout 5 --max-time 8 "http://[$PAC_TEST_LINK_LOCAL%eth0]:{HOST_PORT}/"; echo "LINK_LOCAL_LISTENER rc=$?"
+curl -sS -o /dev/null --noproxy '*' -g --connect-timeout 5 --max-time 8 "http://[$PAC_TEST_LINK_LOCAL%25eth0]:{HOST_PORT}/"; echo "LINK_LOCAL_LISTENER rc=$?"
 curl -sS -o /dev/null --noproxy '*' --connect-timeout 5 --max-time 8 http://host.containers.internal:{HOST_PORT}/; echo "HCI_LISTENER rc=$?"
 getent ahostsv4 {ALLOWED} >/dev/null && echo "RESOLVER answered" || echo "RESOLVER none"
 python3 -I - {' '.join(PUBLIC_RESOLVERS)} <<'PY'
