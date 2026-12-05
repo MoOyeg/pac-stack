@@ -858,8 +858,32 @@ plain `isolated` network stays an acknowledged exposure.
 
 ### Accounts and login (blocked on the current layout)
 
-The layout question goes to the operator before any migration code is written. Proposed,
-subject to the answer:
+**Today (checked 2026-12-05).** Every agent worker mounts the shared
+`/var/lib/pac-stack/pac/agent-home` at `/home/agent` (`pac-agent.container.j2`), and
+`pac-stack login <cli>` signs in into that same directory (`pac-stack.sh.j2`). A route's
+account (`codex/a`, `codex/b`) is a label only: every route of a CLI uses whichever login is
+active there. Stage 3 on the earlier VM ran `codex/a` and `codex/b` on one device-code login,
+so its "review on another login" was two labels over one identity. The launcher VM has run
+only the stand-in CLI.
+
+**Open for the operator (1 of 2):** for each CLI, which route label inherits the current
+login, and is the identity behind that label switched by hand today? Migration code waits for
+this answer.
+
+**Recommended per CLI (2026-12-05, not yet decided):**
+
+| CLI | Recommended mode | Concurrency | Validation |
+|---|---|---|---|
+| Claude | `claude setup-token`. One Podman secret per account (`pac-account-claude-<account>`), given to that account's attempts as `CLAUDE_CODE_OAUTH_TOKEN` through `CredentialRef`. `/login` deferred unless an operator needs it | Attempts share no writable credential file, so they run within the route's existing caps | A real attempt through the proxy; replacing the token before expiry |
+| Codex | ChatGPT login, for explicitly approved, trusted **private** target repositories only. One persistent `CODEX_HOME` per account | One active attempt per account **across all pools** | A second attempt uses the `auth.json` the first one refreshed |
+| agy | **Deferred** (needs the operator's explicit scope decision, below) | — | If kept: identify the current credential backend from file names and configuration metadata only, then a disposable account logs in and persists across containers in an isolated keyring |
+
+Codex eligibility is decided **before PAC mounts any credential**: a public target (such as
+`pac-stack` itself), or one whose visibility is unknown, is ineligible for a ChatGPT-logged-in
+route. Nothing in PAC knows a target's visibility today; this needs a check, approved per
+app, that fails closed.
+
+The layout below stands, subject to the answers:
 
 - **Layout:** `/var/lib/pac-stack/pac/accounts/<cli>/<account>/`, root-owned 0700 on the
   host, mounted only into that account's attempts at the CLI's home path. The uid stays
@@ -908,7 +932,11 @@ subject to the answer:
 1. **Temporal authorization.** The recommendation is option C, rolled out in two steps after
    attempts leave the pool workers, with namespace `write` for PAC's trusted components
    proposed as a tradeoff. Neither it nor any alternative is approved. See [Temporal: authentication and authorization](#temporal-authentication-and-authorization).
-2. **The current account layout** (asked separately). Migration code waits for it.
-3. **The disposable VM**, for steps 1–2 and any later runtime experiment, OpenShell included.
+2. **The current account layout.** For each CLI: which route label inherits the current
+   login, and whether its identity is switched by hand today. Migration code waits for it.
+   Recommendations per CLI are in [Accounts and login](#accounts-and-login-blocked-on-the-current-layout).
+3. **agy's scope in Phase 2.** Recommended: deferred. It stays in the validation scope until
+   the operator decides.
+4. **The disposable VM**, for steps 1–2 and any later runtime experiment, OpenShell included.
    The sequence is [vm-validation.md](vm-validation.md). Which open item waits for which
    blocker is in [improvements.md](improvements.md#what-blocks-what-2026-11-29).
