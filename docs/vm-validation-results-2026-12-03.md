@@ -35,6 +35,7 @@ The branch is `phase2-attempt-launcher`, from `main` at `adb516e`. The VM ran th
 | **`543034c`** | `Sandbox.reap` reads `podman ps` as JSON | **redeploy (off); stage 2.10 and the restart test again: passed** |
 | `d1027e3` | the host-side launcher service, per-pool sockets, protocol version 1 (`pac_attempt_launcher`, off by default) | deploy with the launcher on; stage 2.14 (4 passed, 1 failed, below) |
 | **`451f2d4`** | the launcher reads a refused request before closing; the VM test's other-pool caller runs as root | **redeploy; stage 2.14 and stage 2.10 again: passed** |
+| **`520c6d2`** | `run_agent` through the launcher when `pac_attempt_launcher` is on; launcher failures held for the operator; the client closes its reader | **redeploy; stage 2.15 and stage 2.10 again: passed** |
 
 Each harness run writes `git rev-parse HEAD` into its `results.json`.
 
@@ -51,6 +52,7 @@ Each harness run writes `git rev-parse HEAD` into its `results.json`.
 | 2.12 networked attempt (`da9e58d`) | **passed** under root Podman with firewalld and nftables active: through its own proxy the allowlisted name returns 200 and a name off the list gets 403; a direct connection, the host's link-local address on the bridge (dropped by the host block) and `host.containers.internal` fail, and the host listener logged no request; UDP and TCP DNS to the container's resolver and to public resolvers get no answer; the proxy and network are gone afterwards. Stage 2.10 with the egress unit tests: 75 passed, 0 failed (below: what the 75 were) |
 | 2.13 deployment wiring and startup cleanup (`543034c`) | **passed**: off by default (no `attempt_egress` in `routes.yaml`, no outbound network); enabled, the deployer makes the outbound network as required and the networked attempt passes on the deployed settings; off again, the unit and network are gone. A `pac-sandbox` restart removes exactly the abandoned attempt resources and keeps a live attempt's, a young path and anything not PAC's. Stage 2.10: 82 passed, 0 failed |
 | 2.14 the launcher service (`451f2d4`) | **passed, 5/5**: its own pool's agent worker runs an attempt in a container of its own; another pool's worker, root on the host and a plain container of the agents' uid are refused, as are protocol version 2, a model not in the pool and a workdir outside the run; a caller's disconnect removes its attempt; a launcher killed with SIGKILL is restarted by systemd and reaps the attempt it orphaned before it serves; a `pac-sandbox` restart while a launcher's attempt exits leaves it. Stage 2.10 with the launcher's unit tests: 71 passed, 0 failed |
+| 2.15 `run_agent` through the launcher (`520c6d2`) | **passed, 7/7** (the five of 2.14 and two through Temporal): an Attempt workflow on `codex/a/default` returns `ok`, run by the launcher in its own container, with the stand-in's log in the run's `logs/`; with the launcher stopped it ends in `error` (`attempt launcher lost`), tries no other route, and the router records no failure and no cooling. Stage 2.10: 74 passed, 0 failed |
 | flake check | `test_pac_route_dispatch.py`: 1 failure in 3 at `762a22c` and 1 in 3 at `adb516e`, different tests, each `RPCError: Timeout expired`. Pre-existing, unrelated to this slice |
 
 ## Stage 1 at `b4deb64`
@@ -586,6 +588,37 @@ skips (the same two as before), 0 failed.
 deploy logs, both launcher test runs (JUnit XML for `451f2d4`), stage 2.10 log and JUnit XML,
 the versions, and the inventory before the launcher was enabled.
 
+## Stage 2.15: `run_agent` through the launcher (`520c6d2`)
+
+Run 2026-12-05 on the same VM, inventory as in stage 2.14 (launcher on, stand-in CLI).
+Redeploy `--tags pac`: `failed=0`. The agent worker's command line now ends
+`--launcher /run/pac-launcher/launcher.sock`, and it logs "attempts run through the launcher
+… not in this worker".
+
+`test_pac_launcher_integration.py`: **7 passed, 0 failed.** The five of stage 2.14, and two
+that start an `Attempt` workflow from `pac-control-worker`, through Temporal, onto the
+pool's agent worker:
+
+| Test | Shows |
+|---|---|
+| `test_an_attempt_workflow_runs_through_the_launcher` | the workflow returns `ok` on `codex/a/default`, having tried only it; `logs/implement.log` holds the stand-in's output (uid 2001, its own stdout section); the launcher's journal names the attempt's container, which is gone afterwards |
+| `test_a_stopped_launcher_fails_the_attempt_for_the_operator` | with `pac-launcher` stopped, the workflow ends in `error` with `attempt launcher lost: …`, tries no other route, leaves no container; the launcher serves again after its start |
+
+**The router after both** (`results/router-health-520c6d2.json`): `codex/a/default` has 0
+failures, no cooling, last status `ok`. The launcher failure was not reported as the
+provider's.
+
+A defect found before the VM run, by the new cancellation unit test: `request_attempt`
+closed its socket but not the reader made from it, which kept the descriptor open. A
+cancelled `run_agent`'s connection stayed open, so the launcher kept the attempt running.
+Fixed in `520c6d2`.
+
+**Stage 2.10 at `520c6d2`:** 74 passed (2.14's 71 and the three `run_agent` unit tests), the
+same 2 environmental skips, 0 failed.
+
+**Evidence:** `results/pac-vm-evidence-20261205T064634Z.tgz` (sha256 `36fb54af…67c300e`): the
+deploy log, the launcher test log and JUnit XML, the router health, stage 2.10 log and JUnit XML.
+
 ## Not covered here
 
 - **Confirmed allowlists.** The deployer can render them (stage 2.13), but no CLI's is
@@ -596,6 +629,7 @@ the versions, and the inventory before the launcher was enabled.
   `pac.egress` are untested (no real or disposable account on the VM).
 - A Squid configuration that refuses a ClientHello without SNI (R8). The owner chose
   `pac.egress` without testing one.
-- `run_agent` is **unchanged**. It still runs the CLI in the agent worker; the launcher service
-  runs (stage 2.14) but nothing calls it. Selected-account login (step 5) is still blocked on the account layout.
+- **`run_agent` through the launcher with a real CLI.** Stage 2.15 used the stand-in. Attempts
+  carry no login until step 5, so `pac_attempt_launcher` stays off by default and production
+  `run_agent` still runs the CLI in the agent worker. Selected-account login (step 5) is still blocked on the account layout.
 - Codex's own bubblewrap sandbox inside an attempt container: no Codex CLI ran.
