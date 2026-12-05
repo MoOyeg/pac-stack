@@ -33,6 +33,8 @@ The branch is `phase2-attempt-launcher`, from `main` at `adb516e`. The VM ran th
 | `98fdb69` | deployment wiring (`pac_attempt_egress`, off by default) and startup cleanup | default-off deploy; restart test; enabled deploy |
 | `fb4fd58` | the egress VM test passes the launcher's labels through | egress tests on the deployed settings; off again; stage 2.10 (failed: `Sandbox.reap`, below) |
 | **`543034c`** | `Sandbox.reap` reads `podman ps` as JSON | **redeploy (off); stage 2.10 and the restart test again: passed** |
+| `d1027e3` | the host-side launcher service, per-pool sockets, protocol version 1 (`pac_attempt_launcher`, off by default) | deploy with the launcher on; stage 2.14 (4 passed, 1 failed, below) |
+| **`451f2d4`** | the launcher reads a refused request before closing; the VM test's other-pool caller runs as root | **redeploy; stage 2.14 and stage 2.10 again: passed** |
 
 Each harness run writes `git rev-parse HEAD` into its `results.json`.
 
@@ -48,6 +50,7 @@ Each harness run writes `git rev-parse HEAD` into its `results.json`.
 | 2.11 the deployed host block (`53c1bb1`) | **passed**: deploy `failed=0`, the deployer's own check passed; altering or deleting the table fails the check; after a reboot nftables, firewalld and the host block are active, the table is in place, `dns_gateways` is empty and the check passes; stage 2.10 again **44 passed, 0 failed**; with the table deleted, a deployed launch is refused before any container is created |
 | 2.12 networked attempt (`da9e58d`) | **passed** under root Podman with firewalld and nftables active: through its own proxy the allowlisted name returns 200 and a name off the list gets 403; a direct connection, the host's link-local address on the bridge (dropped by the host block) and `host.containers.internal` fail, and the host listener logged no request; UDP and TCP DNS to the container's resolver and to public resolvers get no answer; the proxy and network are gone afterwards. Stage 2.10 with the egress unit tests: 75 passed, 0 failed (below: what the 75 were) |
 | 2.13 deployment wiring and startup cleanup (`543034c`) | **passed**: off by default (no `attempt_egress` in `routes.yaml`, no outbound network); enabled, the deployer makes the outbound network as required and the networked attempt passes on the deployed settings; off again, the unit and network are gone. A `pac-sandbox` restart removes exactly the abandoned attempt resources and keeps a live attempt's, a young path and anything not PAC's. Stage 2.10: 82 passed, 0 failed |
+| 2.14 the launcher service (`451f2d4`) | **passed, 5/5**: its own pool's agent worker runs an attempt in a container of its own; another pool's worker, root on the host and a plain container of the agents' uid are refused, as are protocol version 2, a model not in the pool and a workdir outside the run; a caller's disconnect removes its attempt; a launcher killed with SIGKILL is restarted by systemd and reaps the attempt it orphaned before it serves; a `pac-sandbox` restart while a launcher's attempt exits leaves it. Stage 2.10 with the launcher's unit tests: 71 passed, 0 failed |
 | flake check | `test_pac_route_dispatch.py`: 1 failure in 3 at `762a22c` and 1 in 3 at `adb516e`, different tests, each `RPCError: Timeout expired`. Pre-existing, unrelated to this slice |
 
 ## Stage 1 at `b4deb64`
@@ -535,6 +538,54 @@ now reads `podman ps --format json`, as the attempt cleanup already did.
 four deploy logs, the egress and restart test logs, both stage 2.10 runs, and the inventory
 before the test.
 
+## Stage 2.14: the launcher service (`d1027e3`, then `451f2d4`)
+
+Run 2026-12-04 and 2026-12-05 on the same VM. The inventory adds `pac_attempt_launcher: true`
+and `pac_attempt_launcher_image: localhost/pac-test/standin-cli:latest`, a stand-in CLI built
+on the pac image (`tests/pac/fixtures/standin-cli`). That change is the test's own and is
+**still in place** for the `run_agent` step (`results/inventory-all.yml.before-launcher`).
+`nftables.service` is still enabled by hand (stage 2.11).
+
+Command: `sudo PAC_LAUNCHER_VM=1 .venv/bin/python -m pytest -rA tests/pac/test_pac_launcher_integration.py`
+(about 3 minutes; it kills the launcher and restarts `pac-sandbox`).
+
+### At `d1027e3`: 4 passed, 1 failed
+
+`test_other_callers_and_bad_requests_are_refused` failed with empty output from a caller. A
+probe of each caller separately found two defects:
+- **The test's.** Its other-pool caller ran under `systemd-run -p User=2001`. Uid 2001 has no
+  passwd entry on the host, so systemd failed the unit (exit 217) before the client ran. The
+  caller now runs as root: the cgroup alone has to tell it apart, which is the stronger test.
+- **The launcher's.** Root on the host, a root unit in another pool's slot and a plain
+  container each received the refusal and then `ECONNRESET`. The launcher refused them before
+  reading their request, and a Unix socket closed with unread data resets the peer. A caller
+  could lose the refusal line. The launcher now reads the rest of that one request line,
+  bounded by `MAX_REQUEST` bytes and 5 s, before closing. A unit test sends a 1 MiB request
+  after the refusal: it fails on `d1027e3` with a reset and passes on `451f2d4`.
+
+### At `451f2d4`: 5 passed, 0 failed
+
+Redeploy `--tags pac`: `ok=47 changed=6 failed=0`; the running launcher has the fix. The
+probe, repeated five times as root on the host: the refusal, then a clean end, no reset.
+
+| Test | Shows |
+|---|---|
+| `test_its_own_pool_runs_an_attempt_in_a_container_of_its_own` | the pool's agent worker, over its mounted socket, gets `started`, heartbeats and a result; the attempt ran in its own container with its own scratch home, and the container is gone afterwards |
+| `test_other_callers_and_bad_requests_are_refused` | another pool's unit (root), root on the host and a container of uid 2001 with the socket mounted are refused by cgroup; protocol version 2, an unknown model and a workdir escaping the run are refused; no container was made |
+| `test_a_caller_disconnect_removes_the_attempt` | the caller leaves after `started`; the container is removed within 30 s |
+| `test_a_killed_launcher_comes_back_and_reaps_what_it_orphaned` | `kill -KILL` on the launcher: the caller's connection drops with no result; systemd restarts it; the new instance takes the same lock inode under a new instance ID, logs its startup cleanup before it serves, the orphaned attempt is gone, and a new attempt then runs to a result |
+| `test_a_sandbox_restart_while_an_attempt_exits_leaves_the_launchers_attempts` | the sandbox worker restarts as a real attempt exits, past the 120 s grace: the attempt still returns its result; an exited container labelled with the live launcher's instance is kept; the cleanup log names neither |
+
+`pac-sandbox` needed SIGKILL after its 10 s stop timeout during the restart test, at both
+revisions. It came back and cleaned up as expected. Not investigated here.
+
+**Stage 2.10 at `451f2d4`, with `test_pac_launcher.py` added:** 71 passed, 2 environmental
+skips (the same two as before), 0 failed.
+
+**Evidence:** `results/pac-vm-evidence-20261205T062752Z.tgz` (sha256 `7252f425…6a9e77`): both
+deploy logs, both launcher test runs (JUnit XML for `451f2d4`), stage 2.10 log and JUnit XML,
+the versions, and the inventory before the launcher was enabled.
+
 ## Not covered here
 
 - **Confirmed allowlists.** The deployer can render them (stage 2.13), but no CLI's is
@@ -545,6 +596,6 @@ before the test.
   `pac.egress` are untested (no real or disposable account on the VM).
 - A Squid configuration that refuses a ClientHello without SNI (R8). The owner chose
   `pac.egress` without testing one.
-- `run_agent` is **unchanged**. It still runs the CLI in the agent worker; the attempt launcher
-  is not wired. Selected-account login (step 5) is still blocked on the account layout.
+- `run_agent` is **unchanged**. It still runs the CLI in the agent worker; the launcher service
+  runs (stage 2.14) but nothing calls it. Selected-account login (step 5) is still blocked on the account layout.
 - Codex's own bubblewrap sandbox inside an attempt container: no Codex CLI ran.

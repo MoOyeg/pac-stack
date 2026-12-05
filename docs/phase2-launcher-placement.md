@@ -1,7 +1,8 @@
 # Phase 2: where the attempt launcher runs
 
-*Decided 2026-12-04. The ownership lock is implemented. The host-side launcher service
-and its sockets are pending. Phase 2 stays open.*
+*Decided 2026-12-04. The ownership lock and the host-side launcher service with its
+per-pool sockets are implemented and passed VM stage 2.14 (`451f2d4`). `run_agent` does not
+call it yet. Phase 2 stays open.*
 
 ## Decision
 
@@ -192,10 +193,8 @@ From [the VM results](vm-validation-results-2026-12-03.md#stage-213-deployment-w
 
 ## Next
 
-1. The launcher service, its per-pool sockets, and the version 1 protocol. Keep the lock
-   directory across service restarts and finish startup reaping before opening sockets.
-   Coordinate sandbox startup cleanup with launcher ownership so it preserves an exited
-   attempt while its live launcher is still collecting the result.
+1. ~~The launcher service, its per-pool sockets, and the version 1 protocol.~~ Done:
+   `d1027e3`, `451f2d4`; [VM stage 2.14](vm-validation-results-2026-12-03.md#stage-214-the-launcher-service-d1027e3-then-451f2d4).
 2. `run_agent` calling it.
 
 Still waiting on other things:
