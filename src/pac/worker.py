@@ -90,10 +90,13 @@ async def _sync_inventory(client, routes):
         await asyncio.sleep(30)
 
 
-async def agent(routes, pool_names):
+async def agent(routes, pool_names, launcher_socket=None):
     client = await Client.connect(routes.temporal_address, namespace=routes.namespace)
     activities.set_client(client)
     activities.AGENT_LIMITS.update(scratch_gb=routes.attempt_scratch_gb, floor_gb=routes.free_floor_gb)
+    activities.LAUNCHER_SOCKET = launcher_socket
+    if launcher_socket:
+        log.info("attempts run through the launcher at %s, not in this worker", launcher_socket)
     workers = []
     for name in pool_names:
         pool = routes.pools[name]
@@ -129,6 +132,8 @@ def main(argv=None):
     parser.add_argument("--routes", required=True)
     parser.add_argument("--apps", help="directory of app contracts (control)")
     parser.add_argument("--pool", action="append", default=[], help="cli/account/pool (agent)")
+    parser.add_argument("--launcher", help="this pool's attempt launcher socket (agent): run every attempt "
+                        "through it, never the CLI in this worker")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     routes = load_routes(args.routes)
@@ -144,7 +149,9 @@ def main(argv=None):
         unknown = [p for p in args.pool if p not in routes.pools]
         if unknown:
             parser.error(f"unknown pool(s): {', '.join(unknown)}")
-        asyncio.run(agent(routes, args.pool))
+        if args.launcher and len(args.pool) > 1:
+            parser.error("--launcher serves one pool: its socket names the pool")
+        asyncio.run(agent(routes, args.pool, args.launcher))
 
 
 if __name__ == "__main__":

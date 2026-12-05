@@ -472,6 +472,7 @@ def request_attempt(path: str, request: dict, *, heartbeat=None, silence: float 
     cancels the attempt, and propagates. LauncherRefused, LauncherLost, or SandboxError for the
     launcher's own error."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    reader = None
     try:
         sock.settimeout(silence)
         try:
@@ -499,6 +500,10 @@ def request_attempt(path: str, request: dict, *, heartbeat=None, silence: float 
             if kind == "heartbeat" and heartbeat is not None:
                 heartbeat(event.get("elapsed", 0))
     finally:
+        # Both: the reader holds the socket's descriptor too, and the launcher ends the attempt
+        # only when the connection is really closed (a cancel raises out of heartbeat).
+        if reader is not None:
+            reader.close()
         sock.close()
 
 

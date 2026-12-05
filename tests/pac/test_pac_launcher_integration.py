@@ -2,10 +2,12 @@
 an agent worker's own pool runs an attempt in a container of its own; another pool's worker,
 another container and the host are refused; a caller's disconnect removes the attempt; a
 launcher killed with SIGKILL comes back, keeps its lock's inode and reaps the attempt it
-orphaned before serving again; and a sandbox-worker restart while an attempt exits leaves the
-launcher's attempts alone.
+orphaned before serving again; a sandbox-worker restart while an attempt exits leaves the
+launcher's attempts alone; and an Attempt workflow, through Temporal and the pool's agent
+worker's run_agent, runs in the launcher's container, or ends in error for the operator when
+the launcher is stopped.
 
-DISPOSABLE VM ONLY: it kills pac-launcher and restarts pac-sandbox. Root, PAC_LAUNCHER_VM=1,
+DISPOSABLE VM ONLY: it kills and stops pac-launcher and restarts pac-sandbox. Root, PAC_LAUNCHER_VM=1,
 the stack deployed with pac_attempt_launcher: true and pac_attempt_launcher_image set to the
 stand-in (tests/pac/fixtures/standin-cli, built here if missing), and a pool's agent worker
 (PAC_LAUNCHER_POOL, default codex-a-default). About six minutes:
@@ -237,3 +239,63 @@ def test_a_sandbox_restart_while_an_attempt_exits_leaves_the_launchers_attempts(
         assert exists(exited) and exited not in log and container(run) not in log
     finally:
         sh("podman", "rm", "-f", "-t", "0", exited)
+
+
+# ---- run_agent through Temporal: the Attempt workflow, the pool's agent worker, the launcher -----
+WORKFLOW = r'''
+import asyncio, dataclasses, json, sys
+from temporalio.client import Client
+from pac.config import CONTROL_QUEUE, load_routes
+from pac.workflows import Attempt, AttemptParams, RouteCandidate
+run_id, route, model = sys.argv[1:4]
+async def main():
+    routes = load_routes("/etc/pac/routes.yaml")
+    client = await Client.connect(routes.temporal_address, namespace=routes.namespace)
+    cli, account, _pool = route.split("/")
+    params = AttemptParams(run_id=run_id, stage="implement", role="implementer",
+                           candidates=[RouteCandidate(route, cli, account, model)],
+                           workdir=f"{routes.runs_dir}/{run_id}/repo",
+                           prompt_path=f"{routes.runs_dir}/{run_id}/prompts/implement.md",
+                           read_only=False, max_turns=5, timeout=600)
+    result = await client.execute_workflow(Attempt.run, params, id=f"wf-{run_id}", task_queue=CONTROL_QUEUE)
+    print(json.dumps(dataclasses.asdict(result)))
+asyncio.run(main())
+'''
+ROUTE = POOL.replace("-", "/")
+
+
+def through_temporal(run_id):
+    """An Attempt workflow started from the control worker (which reaches Temporal), as a run would."""
+    base = RUNS_HOST / run_id
+    for name in ("prompts", "logs"):
+        (base / name).mkdir()
+        os.chown(base / name, 2000, 2000)
+        os.chmod(base / name, 0o2775)
+    (base / "prompts" / "implement.md").write_text("hello through temporal")
+    os.chmod(base / "prompts" / "implement.md", 0o644)
+    done = sh("podman", "exec", "pac-control-worker", "python", "-c", WORKFLOW, run_id, ROUTE, MODEL, timeout=900)
+    assert done.returncode == 0, done.stderr[-3000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_an_attempt_workflow_runs_through_the_launcher(run):
+    cursor = journal_cursor("pac-launcher.service")
+    result = through_temporal(run)
+    assert result["status"] == "ok" and result["route"] == ROUTE and result["tried"] == [ROUTE], result
+    log = (RUNS_HOST / run / "logs" / "implement.log").read_text()
+    assert "--- stdout ---" in log and "stand-in codex: uid 2001" in log, log[-2000:]
+    assert container(run) in journal_since("pac-launcher.service", cursor)  # the launcher ran it, not the worker
+    assert not exists(container(run))
+
+
+def test_a_stopped_launcher_fails_the_attempt_for_the_operator(run):
+    cursor = journal_cursor("pac-launcher.service")
+    assert sh("systemctl", "stop", "pac-launcher.service").returncode == 0
+    try:
+        result = through_temporal(run)
+    finally:
+        assert sh("systemctl", "start", "pac-launcher.service").returncode == 0
+    assert result["status"] == "error" and result["tried"] == [ROUTE], result
+    assert "attempt launcher lost" in result["detail"], result
+    assert not exists(container(run))
+    wait_for(lambda: "serving" in journal_since("pac-launcher.service", cursor), 60, "the launcher serving again")

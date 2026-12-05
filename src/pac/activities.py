@@ -1059,6 +1059,13 @@ def save_output(args: dict) -> str:
 
 # ---- the agent ---------------------------------------------------------------------------------
 AGENT_LIMITS = {"scratch_gb": 20, "floor_gb": 15}  # set by the agent worker from routes.yaml
+# This pool's socket of the host-side attempt launcher (pac.launcher), set by the agent worker
+# when the deployment turned the launcher on. Then the CLI never runs in the agent worker:
+# a missing socket is an error, not a reason to fall back to running it here.
+LAUNCHER_SOCKET: str | None = None
+# The type of the ApplicationError run_agent raises when the launcher refused the attempt, lost
+# it, or failed itself: no verdict on the provider. workflows.worker_lost treats it as a lost worker.
+LAUNCHER_ERROR = "AttemptLauncher"
 
 
 def attempt_scratch(params: AgentParams) -> tuple[Path, dict[str, str]]:
@@ -1084,6 +1091,8 @@ async def run_agent(params: AgentParams) -> AgentResult:
                            message=admission.get("until") or "")
     prompt = Path(params.prompt_path).read_text()
     log_path = str(Path(params.prompt_path).parent.parent / "logs" / f"{params.stage}.log")
+    if LAUNCHER_SOCKET:
+        return await _run_through_launcher(params, prompt, log_path)
     tmp, tmp_env = attempt_scratch(params)
     environment = {**params.environment, **tmp_env}
     budget = pac_agent.Budget(
@@ -1115,6 +1124,45 @@ async def run_agent(params: AgentParams) -> AgentResult:
                        seconds=result.seconds, usage=json.loads(json.dumps(result.usage)),
                        reset_in_seconds=result.reset_in_seconds, log_path=log_path)
 
+
+
+async def _run_through_launcher(params: AgentParams, prompt: str, log_path: str) -> AgentResult:
+    """The attempt in a container of its own, started by the host-side launcher over this
+    pool's socket. The launcher decides the CLI, image, environment and budget from routes.yaml
+    and makes the attempt's scratch; this sends what the workflow decided and relays heartbeats.
+    Cancelling closes the connection (at the launcher's next heartbeat), which removes the
+    attempt's container."""
+    from pac import attempt, launcher
+
+    spec = attempt.AttemptSpec.from_agent_params(params, prompt)
+    request = {"run_id": spec.run_id, "stage": spec.stage, "role": spec.role, "model": spec.model,
+               "workdir": spec.workdir, "prompt": spec.prompt, "max_turns": spec.max_turns, "timeout": spec.timeout}
+    loop = asyncio.get_running_loop()
+    context = contextvars.copy_context()
+    cancelled = {"flag": False}
+
+    def heartbeat(elapsed):
+        if cancelled["flag"]:
+            raise asyncio.CancelledError()
+        loop.call_soon_threadsafe(context.run, activity.heartbeat, {"elapsed": int(elapsed), "stage": params.stage})
+
+    task = loop.run_in_executor(None, lambda: launcher.request_attempt(LAUNCHER_SOCKET, request, heartbeat=heartbeat))
+    try:
+        result, text = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        cancelled["flag"] = True
+        raise
+    except (launcher.LauncherRefused, launcher.LauncherLost, sandbox.SandboxError) as exc:
+        what = {launcher.LauncherRefused: "refused", launcher.LauncherLost: "lost"}.get(type(exc), "failed")
+        raise ApplicationError(f"attempt launcher {what}: {exc}"[:2000], type=LAUNCHER_ERROR, non_retryable=True) from None
+    try:
+        Path(log_path).write_text(text)
+    except OSError as exc:  # the result stands; the log is the operator's, not the workflow's
+        activity.logger.warning("could not keep the attempt's log at %s: %s", log_path, exc)
+        log_path = ""
+    return AgentResult(status=result.status, message=result.message, detail=result.detail,
+                       seconds=result.seconds, usage=json.loads(json.dumps(result.usage)),
+                       reset_in_seconds=result.reset_in_seconds, log_path=log_path)
 
 CONTROL_ACTIVITIES = [
     tracker_read, tracker_claim, tracker_comment, tracker_criteria, tracker_decide, tracker_resume, tracker_finish,

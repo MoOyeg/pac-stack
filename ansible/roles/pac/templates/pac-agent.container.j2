@@ -31,7 +31,7 @@ Volume=/run/pac-launcher/pools/{{ route | replace('/', '-') }}:/run/pac-launcher
 SecurityLabelType=container_engine_t
 {% endif %}
 PodmanArgs=--umask=0002 --pids-limit={{ pac_agents_tasks_max }}
-Exec=python -m pac.worker agent --routes /etc/pac/routes.yaml --pool {{ route }}
+Exec=python -m pac.worker agent --routes /etc/pac/routes.yaml --pool {{ route }}{% if pac_attempt_launcher | bool %} --launcher /run/pac-launcher/launcher.sock{% endif %}
 
 [Service]
 # Every agent container shares the slice's memory and task budget.

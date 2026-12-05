@@ -302,7 +302,7 @@
   loop_control:
     loop_var: unit_path
 
-# ---- The attempt launcher (pac_attempt_launcher; run_agent does not call it yet) -------------
+# ---- The attempt launcher (pac_attempt_launcher; run_agent calls it when it is on) -----------
 - name: The attempt launcher's runtime directories (tmpfiles.d, so they outlive its restarts)
   ansible.builtin.copy:
     dest: /etc/tmpfiles.d/pac-launcher.conf

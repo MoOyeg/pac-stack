@@ -116,7 +116,12 @@ class RunResult:
 
 def worker_lost(exc: ActivityError) -> bool:
     """The activity's heartbeat stopped: its agent worker was restarted, killed or lost with
-    its host. Every other failure is the attempt's own (the CLI, the provider)."""
+    its host. Or the attempt launcher refused, lost or failed the attempt (run_agent's
+    LAUNCHER_ERROR): the same for the workflow, no verdict on the provider. Every other failure
+    is the attempt's own (the CLI, the provider). Replay-safe: no history recorded before the
+    launcher holds that error type."""
+    if isinstance(exc.cause, ApplicationError) and exc.cause.type == activities.LAUNCHER_ERROR:
+        return True
     return isinstance(exc.cause, TemporalTimeout) and exc.cause.type == TimeoutType.HEARTBEAT
 
 

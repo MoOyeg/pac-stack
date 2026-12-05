@@ -1,8 +1,8 @@
 # Phase 2: where the attempt launcher runs
 
 *Decided 2026-12-04. The ownership lock and the host-side launcher service with its
-per-pool sockets are implemented and passed VM stage 2.14 (`451f2d4`). `run_agent` does not
-call it yet. Phase 2 stays open.*
+per-pool sockets are implemented and passed VM stage 2.14 (`451f2d4`). With
+`pac_attempt_launcher` on, `run_agent` calls it (VM stage 2.15). Phase 2 stays open.*
 
 ## Decision
 
@@ -195,7 +195,12 @@ From [the VM results](vm-validation-results-2026-12-03.md#stage-213-deployment-w
 
 1. ~~The launcher service, its per-pool sockets, and the version 1 protocol.~~ Done:
    `d1027e3`, `451f2d4`; [VM stage 2.14](vm-validation-results-2026-12-03.md#stage-214-the-launcher-service-d1027e3-then-451f2d4).
-2. `run_agent` calling it.
+2. `run_agent` calling it. With `pac_attempt_launcher` on, the agent worker gets
+   `--launcher /run/pac-launcher/launcher.sock` and `run_agent` sends every attempt there,
+   never running the CLI itself; a missing socket is an error, not a fallback. A refusal, a
+   lost connection or the launcher's own error is a non-retryable `AttemptLauncher` error,
+   which `workflows.worker_lost` treats as a lost worker: no provider is blamed and the attempt
+   waits for an operator. Attempts still carry no login (step 5), so the setting stays off.
 
 Still waiting on other things:
 - per-CLI allowlists and credential refresh, which need disposable accounts;

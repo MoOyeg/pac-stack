@@ -446,6 +446,7 @@ def test_only_a_heartbeat_timeout_counts_as_a_lost_worker():
     assert worker_lost(failed(timeout(TimeoutType.HEARTBEAT)))
     assert not worker_lost(failed(timeout(TimeoutType.START_TO_CLOSE)))     # the CLI ran too long
     assert not worker_lost(failed(ApplicationError("the CLI crashed")))
+    assert worker_lost(failed(ApplicationError("attempt launcher lost: gone", type=acts.LAUNCHER_ERROR)))
 
 
 def test_a_failing_agent_still_reports_a_provider_error(server_available):
@@ -475,5 +476,23 @@ def test_a_lost_agent_worker_waits_for_the_operator_and_cools_nothing(server_ava
         assert launches == []          # CLAUDE was eligible and never launched
         return await h.query("health")
     health = run(body, behaviours={CODEX: lost})
+    for route in (CODEX, CLAUDE):
+        assert route not in health or (not health[route]["cooling_until"] and health[route]["failures"] == 0)
+
+
+def test_a_launcher_failure_waits_for_the_operator_and_cools_nothing(server_available):
+    """The attempt launcher lost or refused the attempt: as for a lost agent worker, no
+    provider is blamed and nothing else starts."""
+    async def launcher_lost():
+        raise ApplicationError("attempt launcher lost: the launcher closed the connection without a result",
+                               type=acts.LAUNCHER_ERROR, non_retryable=True)
+
+    async def body(env, h, launches):
+        result = await (await h.start([CODEX, CLAUDE])).result()
+        assert result.status == "error" and result.route == CODEX and result.tried == [CODEX]
+        assert "attempt launcher lost" in result.detail
+        assert launches == []
+        return await h.query("health")
+    health = run(body, behaviours={CODEX: launcher_lost})
     for route in (CODEX, CLAUDE):
         assert route not in health or (not health[route]["cooling_until"] and health[route]["failures"] == 0)

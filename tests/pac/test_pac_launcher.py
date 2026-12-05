@@ -283,3 +283,87 @@ def test_a_second_launcher_exits_before_podman(tmp_path, monkeypatch):
         code = launcher.main(["--routes", str(routes_path), "--attempt-image", "img", "--lock-dir", str(tmp_path),
                               "--pools-dir", str(tmp_path / "pools")])
     assert code == 1 and touched == [] and not (tmp_path / "pools").exists()
+
+
+# ---- run_agent through the launcher (the agent worker's side) ----------------------------------
+@pytest.fixture
+def through_launcher(service, tmp_path, monkeypatch):
+    """run_agent in an activity environment, admitted, with this pool's launcher socket."""
+    import asyncio
+
+    pytest.importorskip("temporalio")
+    from temporalio.testing import ActivityEnvironment
+
+    from pac import activities as acts
+    svc, fake = service
+
+    async def admitted(route):
+        return {"admitted": True}
+    monkeypatch.setattr(acts, "admit_attempt", admitted)
+    monkeypatch.setattr(acts, "LAUNCHER_SOCKET", sock_path(svc))
+    base = tmp_path / "r1"
+    (base / "prompts").mkdir(parents=True)
+    (base / "logs").mkdir()
+    beats = []
+    env = ActivityEnvironment()
+    env.on_heartbeat = lambda *details: beats.append(details)
+
+    def params(prompt, stage="implement", read_only=False):
+        path = base / "prompts" / f"{stage}.md"
+        path.write_text(prompt)
+        return acts.AgentParams(run_id="r1", stage=stage, cli="claude", model="m1", workdir=f"{RUNS}/r1/repo",
+                                prompt_path=str(path), read_only=read_only, max_turns=5, timeout=60,
+                                environment={"NOT_SENT": "x"})
+
+    def call(p):
+        return asyncio.run(env.run(acts.run_agent, p))
+    return acts, svc, fake, env, beats, base, params, call
+
+
+def test_run_agent_runs_the_attempt_through_the_launcher(through_launcher):
+    _acts, _svc, fake, _env, _beats, base, params, call = through_launcher
+    result = call(params("ok"))
+    assert (result.status, result.message, result.usage) == ("ok", "done", {"in": 3})
+    assert result.log_path == str(base / "logs" / "implement.log")
+    assert (base / "logs" / "implement.log").read_text() == "the log"
+    spec = fake.specs[-1]
+    assert (spec.role, spec.cli, spec.environment) == ("implementer", "claude", {"LANG": "C.UTF-8"})  # the pool's
+    assert not (base / "tmp").exists()  # the launcher makes the attempt's scratch, not the worker
+    call(params("ok", stage="review-1", read_only=True))
+    assert fake.specs[-1].role == "reviewer"
+
+
+def test_run_agent_turns_every_launcher_failure_into_the_launcher_error(through_launcher, proc, monkeypatch):
+    from temporalio.exceptions import ApplicationError
+    acts, svc, _fake, _env, _beats, _base, params, call = through_launcher
+    with pytest.raises(ApplicationError, match="attempt launcher failed: podman rm failed") as failed:
+        call(params("fail"))
+    assert failed.value.type == acts.LAUNCHER_ERROR and failed.value.non_retryable
+    proc[1]("codex-b-default")
+    with pytest.raises(ApplicationError, match="attempt launcher refused: .*agent worker only") as refused:
+        call(params("ok"))
+    assert refused.value.type == acts.LAUNCHER_ERROR
+    monkeypatch.setattr(acts, "LAUNCHER_SOCKET", str(svc.pools_dir / "missing.sock"))
+    with pytest.raises(ApplicationError, match="attempt launcher lost") as lost:
+        call(params("ok"))
+    assert lost.value.type == acts.LAUNCHER_ERROR
+
+
+def test_cancelling_run_agent_ends_the_launchers_attempt(through_launcher):
+    import asyncio
+    acts, _svc, fake, env, beats, _base, params, _call = through_launcher
+
+    async def scenario():
+        task = asyncio.ensure_future(env.run(acts.run_agent, params("wait")))
+        await asyncio.get_running_loop().run_in_executor(None, fake.started.wait, 5)
+        while not beats:
+            await asyncio.sleep(0.02)
+        env.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(scenario())
+    deadline = time.monotonic() + 5
+    while not fake.ended and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert fake.ended == ["CallerGone"]
+    assert beats[0][0]["stage"] == "implement"
