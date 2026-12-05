@@ -70,6 +70,7 @@ REQUEST_FIELDS = frozenset({"version", "run_id", "stage", "role", "model", "work
                             "timeout"})
 MAX_REQUEST = 4 * 2**20  # bytes of one request line (the prompt is most of it)
 REQUEST_SECONDS = 30.0  # to send the request once connected
+DISCARD_SECONDS = 5.0  # to read the rest of a refused request before closing
 HEARTBEAT_SECONDS = 5.0
 REAP_RETRY_SECONDS = 10.0
 STOP_GRACE_SECONDS = 50.0  # within the unit's TimeoutStopSec
@@ -347,13 +348,15 @@ class LauncherService:
     # ---- one attempt ------------------------------------------------------------------------
     def handle(self, conn: socket.socket, slug: str) -> None:
         pool, _ = self.listeners[slug]
+        request = None
         try:
             try:
                 caller = peer_slug(conn, self.proc_root)
                 if caller != slug:
                     log.warning("pool %s: refused a caller from %s", pool.route, caller or "outside every agent worker")
                     raise Refused(f"this socket serves pool {pool.route}'s agent worker only")
-                spec = attempt_spec(pool, self.routes, self.launcher.sandbox, _read_request(conn))
+                request = _read_request(conn)
+                spec = attempt_spec(pool, self.routes, self.launcher.sandbox, request)
                 name = attempt.AttemptLauncher.container_name(spec)
                 with self._lock:
                     if name in self._active:
@@ -364,6 +367,8 @@ class LauncherService:
                     self._count[slug] = self._count.get(slug, 0) + 1
             except Refused as exc:
                 _send(conn, "refused", reason=str(exc))
+                if request is None:  # refused before its request was read (or while reading it)
+                    _discard_request(conn)
                 return
             try:
                 self._run(conn, pool, spec, name)
@@ -413,6 +418,22 @@ class LauncherService:
             return
         log.info("pool %s: %s finished: %s", pool.route, name, result.status)
         _send(conn, "result", result=dataclasses.asdict(result), log="".join(logs))
+
+
+def _discard_request(conn: socket.socket) -> None:
+    """Read the rest of a request we refused before reading it, up to its newline (bounded in
+    bytes and time): a Unix socket closed with unread data resets the caller's end, and the
+    caller can lose the refusal it was about to read."""
+    deadline, left = time.monotonic() + DISCARD_SECONDS, MAX_REQUEST
+    try:
+        while left > 0 and (wait := deadline - time.monotonic()) > 0:
+            conn.settimeout(wait)
+            chunk = conn.recv(65536)
+            if not chunk or b"\n" in chunk:
+                return
+            left -= len(chunk)
+    except OSError:
+        pass
 
 
 def _try_send(conn, event, **fields):

@@ -164,9 +164,9 @@ def test_its_own_pool_runs_an_attempt_in_a_container_of_its_own(run):
 
 def test_other_callers_and_bad_requests_are_refused(run):
     # A process in another pool's agent worker (a unit of that name in the agents' slice).
+    # Root, so only the cgroup tells it apart (uid 2001 has no passwd entry on the host).
     other = sh("systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--slice=pac-agents.slice",
-               f"--unit=pac-agent-zz-other-{run}", "-p", "User=2001", "-p", "Group=2000",
-               "python3", "-c", CLIENT, HOST_SOCK, request(run), timeout=60)
+               f"--unit=pac-agent-zz-other-{run}", "python3", "-c", CLIENT, HOST_SOCK, request(run), timeout=60)
     # Root on the host, and a container of the agents' uid with the socket mounted.
     host = sh("python3", "-c", CLIENT, HOST_SOCK, request(run))
     plain = sh("podman", "run", "--rm", "--user", "2001:2000", "-v", f"/run/pac-launcher/pools/{POOL}:/s:z",

@@ -196,6 +196,23 @@ def test_another_pools_worker_is_refused_on_this_socket(service, proc):
     assert fake.specs == []
 
 
+def test_a_refused_caller_reads_the_refusal_and_a_clean_end(service, proc):
+    # Refused before its request is read, and the request arrives late and large: the launcher
+    # reads it before closing, so the caller is not reset (VM: ECONNRESET after the refusal).
+    svc, _ = service
+    proc[1]("codex-b-default")
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(sock_path(svc))
+    s.settimeout(10)
+    time.sleep(0.3)
+    s.sendall((json.dumps({"version": 1, **request(prompt="x" * 2**20)}) + "\n").encode())
+    data = b""
+    while chunk := s.recv(65536):  # ConnectionResetError here is the defect
+        data += chunk
+    s.close()
+    assert [json.loads(line)["event"] for line in data.splitlines()] == ["refused"]
+
+
 def test_a_caller_disconnect_ends_the_attempt(service):
     svc, fake = service
     s, reader = raw(sock_path(svc), (json.dumps({"version": 1, **request(prompt="wait")}) + "\n").encode())
