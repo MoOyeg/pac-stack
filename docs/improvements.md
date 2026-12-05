@@ -788,7 +788,9 @@ Acceptance evidence before enabling reusable logins:
 - For brokered mode, sentinel secrets never appear inside the sandbox or in histories,
   logs or artifacts. For file/keyring mode, test and document the permitted exposure.
 - Validate Claude subscription, Codex ChatGPT and agy personal/enterprise modes separately.
-  No claim of support based solely on an API-key example or another CLI's success.
+  No claim of support based solely on an API-key example or another CLI's success. agy is
+  deferred from Phase 2 (owner decision, 2026-12-05): its modes are validated when it is
+  taken up, not before Phase 2 closes.
 
 ### Attempt isolation requirements
 

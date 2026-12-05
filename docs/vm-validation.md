@@ -99,4 +99,7 @@ blocked on the account layout.
 | Temporal matrix rerun with the revised harness (evidence only) | the VM ([vm-handoff.md](vm-handoff.md#pending-vm-task-outside-this-sequence)) | its result makes the provisional cells final; it does not decide authorization |
 | Temporal access control | **the authorization decision**, and attempts running in their own containers | the chosen option on the VM (B, then C, if C is chosen), each step its own deployment; check that no container running agent or repository commands holds a Temporal certificate or token; the matrix harness (current version: its `DEADLINE_EXCEEDED` handling changed after the recorded run) against the VM's server; rejection tests; an upgrade with and without `--allow-no-auth` |
 | Accounts | **the account details**, then the VM | the migration dry run, copy and rollback rehearsal; `pac-stack login --account`; credential references delivered to attempts |
-| Login validation per mode | the accounts stage, and disposable accounts | Claude `/login` and setup-token, Codex ChatGPT, agy personal; each through the egress proxy (compatibility currently unverified) |
+| Login validation per mode | the accounts stage, and disposable accounts | Claude `/login` and setup-token, Codex ChatGPT; each through the egress proxy (compatibility currently unverified) |
+
+agy personal login is **deferred from Phase 2** (owner decision, 2026-12-05) and is not among
+its validation criteria. See [phase2-runtime-evaluation.md](phase2-runtime-evaluation.md#decisions-still-open).

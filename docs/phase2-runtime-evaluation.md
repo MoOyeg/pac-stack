@@ -231,7 +231,7 @@ shared agent home. Nothing below switches a route to API billing.
 | Claude, subscription `/login` | No. OpenShell has no profile for it (S). The docs do not say whether a subscription login can be refreshed through a proxy (D: silent) | `.credentials.json` (mode 0600) under the account's `CLAUDE_CONFIG_DIR` (D). Readable and refreshable by the attempt. Concurrent refresh by several attempts is not documented (U) | **Unverified.** Needs a real-login test (below) |
 | Claude, subscription `claude setup-token` | Possibly, with a custom profile that sends `CLAUDE_CODE_OAUTH_TOKEN` as a bearer placeholder. Untested; no such profile ships (U) | `CLAUDE_CODE_OAUTH_TOKEN` in the attempt's environment: a one-year token on the subscription, nothing refreshes it (D). Revocation: not documented (U) | **Candidate preferred mode** for Podman (no shared mutable file). Unverified |
 | Codex, ChatGPT login | Only through upstream's example: refresh in the gateway, an `auth.json` with placeholders in the sandbox (S). Unverified for `codex exec` with `forced_login_method="chatgpt"` (U) | `auth.json` under the account's `CODEX_HOME` (D). The vendor scopes this to "trusted private automation", one `auth.json` per serialized job stream, not shared across concurrent jobs, and "Do not use this workflow for public or open-source repositories" (D) | **Supported only for private repositories with one attempt at a time per account**, once tested. Public repositories: unsupported |
-| Antigravity, personal Google login | No (S: no profile) | The OS keyring (Secret Service over D-Bus on Linux) (D). Where today's container login stores it is not known (U). Never mount the host's keyring or D-Bus | **Unverified.** First, inspect (file names only) what `agy` wrote into the shared agent home on the deployment host |
+| Antigravity, personal Google login | No (S: no profile) | The OS keyring (Secret Service over D-Bus on Linux) (D). Where today's container login stores it is not known (U). Never mount the host's keyring or D-Bus | **Deferred from Phase 2** (owner decision, 2026-12-05). When taken up, first inspect (file names only) what `agy` wrote into the shared agent home on the deployment host |
 | Antigravity, enterprise ADC | OpenShell `google-cloud` with `--from-gcloud-adc` keeps the ADC refresh token out of the sandbox (D); untested (U) | The ADC file with `AGY_ADC_AUTH=true` (D); it contains a refresh token | Separate mode with its own project and entitlements. Not a conversion of the personal login. Unverified |
 
 Sources: [Claude Code authentication](https://code.claude.com/docs/en/authentication),
@@ -819,7 +819,7 @@ The allowed provider remains a channel for anything the attempt sends it.
 - Starting points:
   - Codex: `chatgpt.com`, `auth.openai.com`, `api.openai.com`;
   - Claude: `api.anthropic.com`, plus its subscription refresh endpoint;
-  - agy: its Google endpoints.
+  - agy: its Google endpoints. Not confirmed in Phase 2: agy is deferred (owner decision, 2026-12-05).
 - Confirmed per CLI in discovery mode on the disposable VM, with dummy or disposable credentials only, then enforced.
 - Telemetry and experiment endpoints are denied unless a CLI fails without them.
 
@@ -866,17 +866,18 @@ active there. Stage 3 on the earlier VM ran `codex/a` and `codex/b` on one devic
 so its "review on another login" was two labels over one identity. The launcher VM has run
 only the stand-in CLI.
 
-**Open for the operator (1 of 2):** for each CLI, which route label inherits the current
-login, and is the identity behind that label switched by hand today? Migration code waits for
-this answer.
+**Open, for the deployment host's operator:** for each CLI, which route label inherits the
+current login, and is the identity behind that label switched by hand today? The mapping stays
+open until that operator confirms it. Stage 3 shows that `codex/a` and `codex/b` shared one
+identity; it does not show which label should inherit it. Migration code waits for this answer.
 
-**Recommended per CLI (2026-12-05, not yet decided):**
+**Per CLI (2026-12-05).** Claude and Codex: recommended, not yet decided. agy: decided, deferred.
 
 | CLI | Recommended mode | Concurrency | Validation |
 |---|---|---|---|
 | Claude | `claude setup-token`. One Podman secret per account (`pac-account-claude-<account>`), given to that account's attempts as `CLAUDE_CODE_OAUTH_TOKEN` through `CredentialRef`. `/login` deferred unless an operator needs it | Attempts share no writable credential file, so they run within the route's existing caps | A real attempt through the proxy; replacing the token before expiry |
 | Codex | ChatGPT login, for explicitly approved, trusted **private** target repositories only. One persistent `CODEX_HOME` per account | One active attempt per account **across all pools** | A second attempt uses the `auth.json` the first one refreshed |
-| agy | **Deferred** (needs the operator's explicit scope decision, below) | — | If kept: identify the current credential backend from file names and configuration metadata only, then a disposable account logs in and persists across containers in an isolated keyring |
+| agy | **Deferred from Phase 2** (owner decision, 2026-12-05) | — | When taken up: identify the current credential backend from file names and configuration metadata only, then a disposable account logs in and persists across containers in an isolated keyring |
 
 Codex eligibility is decided **before PAC mounts any credential**: a public target (such as
 `pac-stack` itself), or one whose visibility is unknown, is ineligible for a ChatGPT-logged-in
@@ -924,7 +925,7 @@ The layout below stands, subject to the answers:
 | 3 | Attempt launcher: attempt spec, expected mounts per role (rw/ro), the guard per attempt, scratch budget, transcript; `run_agent` through it with its interface unchanged; real-Podman tests that a reviewer cannot write and attempts cannot see each other, plus cancel, timeout and budget. *Account-independent part implemented and tested locally (`pac.attempt`), not wired: `run_agent` switches after steps 1–2 pass on the VM and an attempt can reach its account's login (step 5)* | steps 1–2; account mounts wait for step 5 |
 | 4 | Temporal, if approved: B (mTLS), then C (roles, `internal-frontend`), each its own deployment, rejection tests from the matrix harness. Only after step 3, so no process that runs agent commands ever holds a Temporal credential | **the authorization decision**; step 3 |
 | 5 | Accounts: layout, login, copy migration with a dry run, leases, revocation, output gates | **the current layout (asked)** |
-| 6 | Validation of each mode with real, disposable accounts: Claude `/login` and setup-token, Codex ChatGPT, agy personal | the operator |
+| 6 | Validation of each mode with real, disposable accounts: Claude `/login` and setup-token, Codex ChatGPT. agy personal is deferred from Phase 2 (owner decision, 2026-12-05) | the operator |
 | 7 | Deployment-host rehearsal: upgrade, migration, rollback | all |
 
 ## Decisions still open
@@ -933,10 +934,13 @@ The layout below stands, subject to the answers:
    attempts leave the pool workers, with namespace `write` for PAC's trusted components
    proposed as a tradeoff. Neither it nor any alternative is approved. See [Temporal: authentication and authorization](#temporal-authentication-and-authorization).
 2. **The current account layout.** For each CLI: which route label inherits the current
-   login, and whether its identity is switched by hand today. Migration code waits for it.
+   login, and whether its identity is switched by hand today. Open until the deployment
+   host's operator confirms it. Migration code waits for it.
    Recommendations per CLI are in [Accounts and login](#accounts-and-login-blocked-on-the-current-layout).
-3. **agy's scope in Phase 2.** Recommended: deferred. It stays in the validation scope until
-   the operator decides.
+3. ~~agy's scope in Phase 2.~~ **Decided (owner decision, 2026-12-05): agy personal login is deferred from
+   Phase 2.** It is not among Phase 2's validation criteria: no agy login, refresh or allowlist
+   is validated before Phase 2 closes, and no disposable Google account is provisioned for it.
+   Taken up after Phase 2, starting from the checks in [Accounts and login](#accounts-and-login-blocked-on-the-current-layout).
 4. **The disposable VM**, for steps 1–2 and any later runtime experiment, OpenShell included.
    The sequence is [vm-validation.md](vm-validation.md). Which open item waits for which
    blocker is in [improvements.md](improvements.md#what-blocks-what-2026-11-29).
