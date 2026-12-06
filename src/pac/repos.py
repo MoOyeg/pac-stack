@@ -30,7 +30,9 @@ import concurrent.futures
 import json
 import os
 import re
+import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -82,7 +84,7 @@ class Report:
         return check
 
     def to_dict(self) -> dict:
-        out = {"name": self.name, "result": self.result, "checks": [c.to_dict() for c in self.checks]}
+        out = {"name": redact(self.name), "result": self.result, "checks": [c.to_dict() for c in self.checks]}
         if self.config is not None:
             out["config"] = redact(self.config)
         return out
@@ -111,7 +113,7 @@ def redact(value):
         value = _TOKEN_PARAM.sub(lambda m: f"{m[1]}=***", value)
         return _SECRET.sub("[redacted]", value)
     if isinstance(value, dict):
-        return {k: redact(v) for k, v in value.items()}
+        return {redact(k): redact(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact(v) for v in value]
     return value
@@ -274,11 +276,27 @@ def independent_reviewers(implementers: list[tuple[str, str]], reviewers: list[t
     return {login: sorted({r for r, rl in reviewers if rl != login}) for _route, login in implementers}
 
 
+def guarded(report: Report, id: str, result: str, fn, *args):
+    """Run one stage of a repository's checks. An exception it did not expect (malformed
+    configuration, a forge answer of the wrong shape) becomes that repository's `result` under
+    `id`, and the other repositories are still reported. Returns fn's value, or None."""
+    try:
+        return fn(*args)
+    except Exception as exc:  # noqa: BLE001 - reported, not raised
+        report.add(id, result, f"{id}: could not be checked ({type(exc).__name__}: {exc})")
+        return None
+
+
 def validate_entry(entry: Enrolled, routes: Routes | None) -> Report:
     report = Report(entry.name)
+    guarded(report, "validation", "invalid", _validate_entry, report, entry, routes)
+    return report
+
+
+def _validate_entry(report: Report, entry: Enrolled, routes: Routes | None) -> None:
     if entry.app is None:
         report.add("contract", "invalid", f"the app contract does not load: {entry.error}", file=str(entry.path))
-        return report
+        return
     report.add("contract", "ok", "the app contract loads", file=str(entry.path))
     contract = repository_contract(entry.app)
     if contract.state == "present":
@@ -299,10 +317,9 @@ def validate_entry(entry: Enrolled, routes: Routes | None) -> Report:
                    host=entry.app.ci_status)
     if routes is None:
         report.add("routes", "unknown", "routes.yaml did not load; routes cannot be checked")
-        return report
-    _validate_routes(report, app, routes)
-    _validate_ci(report, app)
-    return report
+    else:
+        guarded(report, "routes", "invalid", _validate_routes, report, app, routes)
+    guarded(report, "ci_config", "invalid", _validate_ci, report, app)
 
 
 def _validate_routes(report: Report, app: App, routes: Routes) -> None:
@@ -344,8 +361,15 @@ def _validate_ci(report: Report, app: App) -> None:
     problems = []
     if app.ci_wait_minutes < 1:
         problems.append("ci.wait_minutes must be at least 1")
-    if app.ci_dashboard and urllib.parse.urlsplit(app.ci_dashboard).scheme not in ("http", "https"):
-        problems.append("ci.dashboard must be an http(s) URL")
+    if app.ci_dashboard:
+        try:
+            parts = urllib.parse.urlsplit(app.ci_dashboard)
+            _ = parts.port  # raises ValueError on a malformed port
+            ok = parts.scheme in ("http", "https") and bool(parts.hostname)
+        except ValueError:
+            ok = False
+        if not ok:
+            problems.append("ci.dashboard must be an http(s) URL")
     if problems:
         report.add("ci_config", "invalid", "; ".join(problems))
     elif not app.ci_status:
@@ -397,19 +421,72 @@ def read_token(credentials_file: str) -> str:
     return urllib.parse.unquote(password)
 
 
+def _origin(url: str) -> tuple:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme.lower(), (parts.hostname or "").lower(), parts.port or {"http": 80, "https": 443}.get(parts.scheme.lower())
+
+
+class _SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to the origin the request went to. urllib would otherwise carry the
+    Authorization header (the publisher's token) to wherever the forge, or anyone in the path,
+    points it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _origin(newurl) != _origin(req.full_url):
+            raise ProbeError("http", f"refused a redirect to another origin ({_origin(newurl)[1]}): "
+                             "the credentials are not sent there", code)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+RESPONSE_MAX_BYTES = 4 * 1024 * 1024
+
+
 class ForgeReader:
-    """Gitea's API, read-only: GET and nothing else, each request bounded by `timeout`."""
+    """Gitea's API, read-only: GET and nothing else. Each request, the response body included,
+    ends within `timeout` seconds of wall-clock time; redirects stay on the forge's origin."""
 
     def __init__(self, app: App, token: str, timeout: float):
         self.base = f"{app.forge_api}/repos/{urllib.parse.quote(app.forge_owner)}/{urllib.parse.quote(app.forge_repo)}"
         self.token, self.timeout = token, timeout
+        self.opener = urllib.request.build_opener(_SameOriginRedirects)
 
     def get(self, path: str):
+        """The request runs on its own daemon thread and is abandoned at the deadline: a socket
+        timeout bounds each read, not a response that keeps trickling in."""
+        box: dict = {}
+
+        def fetch():
+            try:
+                box["value"] = self._get(path, box)
+            except BaseException as exc:  # noqa: BLE001 - handed to the caller
+                box["error"] = exc
+
+        worker = threading.Thread(target=fetch, name="pac-repos-forge", daemon=True)
+        worker.start()
+        worker.join(self.timeout)
+        if worker.is_alive():
+            # Not response.close(): it waits for the read lock the stalled thread holds. Shutting
+            # the socket down needs no lock and ends that read; the thread is abandoned either way.
+            sock = box.get("socket")
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            raise ProbeError("unreachable", f"GET {path}: no complete answer within {self.timeout:.0f}s")
+        if "error" in box:
+            raise box["error"]
+        return box["value"]
+
+    def _get(self, path: str, box: dict):
         req = urllib.request.Request(self.base + path, method="GET",
                                      headers={"Authorization": "token " + self.token, "Accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return json.loads(r.read(4 * 1024 * 1024) or b"null")
+            with self.opener.open(req, timeout=self.timeout) as r:
+                box["socket"] = getattr(getattr(r.fp, "raw", None), "_sock", None)
+                return json.loads(r.read(RESPONSE_MAX_BYTES) or b"null")
+        except ProbeError:
+            raise
         except urllib.error.HTTPError as exc:
             kind = "auth" if exc.code in (401, 403) else "missing" if exc.code == 404 else "http"
             raise ProbeError(kind, f"GET {path}: HTTP {exc.code}", exc.code) from None
@@ -443,12 +520,15 @@ def forge_checks(report: Report, app: App, token: str | None, timeout: float, mi
         else:
             _probe_failed(report, "forge", exc, "repository")
         return
-    perms = (repo or {}).get("permissions") or {}
+    repo = repo if isinstance(repo, dict) else {}
+    perms = repo.get("permissions") if isinstance(repo.get("permissions"), dict) else {}
     evidence = {"repository": f"{app.forge_owner}/{app.forge_repo}", "pull": perms.get("pull"),
-                "push": perms.get("push"), "archived": bool((repo or {}).get("archived"))}
-    if evidence["archived"]:
+                "push": perms.get("push"), "archived": repo.get("archived")}
+    if repo.get("archived") is True:
         report.add("forge", "invalid", "the repository is archived on the forge", **evidence)
-    elif perms and not perms.get("push"):
+    elif not isinstance(perms.get("push"), bool):
+        report.add("forge", "unknown", "the forge did not report the publisher account's permissions", **evidence)
+    elif not perms["push"]:
         report.add("forge", "degraded", "the publisher account cannot push to the repository", **evidence)
     else:
         report.add("forge", "ok", "the publisher account can read and push", **evidence)
@@ -466,27 +546,43 @@ def forge_checks(report: Report, app: App, token: str | None, timeout: float, mi
                    f"{mirror_commit[:12]} (the next sync catches up)", forge_commit=forge_commit, mirror_commit=mirror_commit)
     else:
         report.add("base_branch", "ok", f"{app.base_branch} at {forge_commit[:12] or '?'}", forge_commit=forge_commit)
-    _protection_check(report, app, branch or {})
+    _protection_check(report, app, branch if isinstance(branch, dict) else {})
     _ci_observed(report, app, forge)
 
 
 def _protection_check(report: Report, app: App, branch: dict) -> None:
-    if "protected" not in branch:
-        report.add("branch_protection", "unknown", "the forge did not report the branch's protection")
-        return
-    contexts = list(branch.get("status_check_contexts") or [])
-    evidence = {"protected": bool(branch["protected"]), "status_checks": bool(branch.get("enable_status_check")),
-                "required_contexts": contexts, "required_approvals": branch.get("required_approvals"),
-                "publisher_can_push": branch.get("user_can_push"), "publisher_can_merge": branch.get("user_can_merge")}
-    if not branch["protected"]:
+    """Only what the forge reported counts: a field that is absent or of the wrong type is
+    unknown, never assumed. Gitea enforces status_check_contexts only when enable_status_check
+    is true."""
+    protected, can_push = branch.get("protected"), branch.get("user_can_push")
+    enabled = branch.get("enable_status_check")
+    contexts = branch.get("status_check_contexts")
+    contexts = list(contexts) if isinstance(contexts, list) else None
+    evidence = {"protected": protected, "status_checks": enabled, "required_contexts": contexts,
+                "required_approvals": branch.get("required_approvals"),
+                "publisher_can_push": can_push, "publisher_can_merge": branch.get("user_can_merge")}
+    if not isinstance(protected, bool):
+        report.add("branch_protection", "unknown", "the forge did not report the branch's protection", **evidence)
+    elif not protected:
         report.add("branch_protection", "warn", f"{app.base_branch} is not protected: anyone with write access can push to it",
                    **evidence)
-    elif branch.get("user_can_push"):
+    elif not isinstance(can_push, bool):
+        report.add("branch_protection", "unknown",
+                   "the forge did not report whether the publisher account may push to the branch", **evidence)
+    elif can_push:
         report.add("branch_protection", "warn", f"the publisher account may push to {app.base_branch} directly", **evidence)
-    elif app.ci_status and app.ci_status not in contexts:
+    elif not app.ci_status:
+        report.add("branch_protection", "ok", f"{app.base_branch} is protected", **evidence)
+    elif not isinstance(enabled, bool) or contexts is None:
+        report.add("branch_protection", "unknown",
+                   "the forge did not report the branch's required status checks", **evidence)
+    elif not enabled:
+        report.add("branch_protection", "warn", f"protected, but status checks are off: {app.ci_status!r} is not enforced",
+                   **evidence)
+    elif app.ci_status not in contexts:
         report.add("branch_protection", "warn", f"protected, but {app.ci_status!r} is not a required status check", **evidence)
     else:
-        report.add("branch_protection", "ok", f"{app.base_branch} is protected", **evidence)
+        report.add("branch_protection", "ok", f"{app.base_branch} is protected and requires {app.ci_status!r}", **evidence)
 
 
 def _ci_observed(report: Report, app: App, forge: ForgeReader) -> None:
@@ -497,13 +593,20 @@ def _ci_observed(report: Report, app: App, forge: ForgeReader) -> None:
         return
     try:
         pulls = forge.get("/pulls?state=all&sort=recentupdate&limit=1") or []
+        if not isinstance(pulls, list) or not all(isinstance(x, dict) for x in pulls):
+            report.add("ci_observed", "unknown", "the forge's pull request list was not in the expected form")
+            return
         if not pulls:
             report.add("ci_observed", "ok", "no pull requests yet: CI has not been exercised (configuration only)",
                        execution="none_observed")
             return
         pull = pulls[0]
         sha = ((pull.get("head") or {}).get("sha")) or ""
-        statuses = [s for s in (forge.get(f"/commits/{sha}/statuses?limit=50") or []) if s.get("context") == app.ci_status]
+        listed = forge.get(f"/commits/{sha}/statuses?limit=50") or [] if sha else []
+        if not isinstance(listed, list):
+            report.add("ci_observed", "unknown", "the forge's commit status list was not in the expected form")
+            return
+        statuses = [s for s in listed if isinstance(s, dict) and s.get("context") == app.ci_status]
     except ProbeError as exc:
         _probe_failed(report, "ci_observed", exc, "CI status")
         return
@@ -612,12 +715,14 @@ def status(opts: Options, snapshot: dict | None = None, snapshot_reason: str = "
         report = validate_entry(entry, routes)
         if entry.app is None:
             return report
-        contract = repository_contract(entry.app)
-        app, _ = effective_config(entry, contract)
-        commit = mirror_check(report, app, opts.stale_minutes)
-        forge_checks(report, app, token, opts.timeout, commit)
+        try:
+            app, _ = effective_config(entry, repository_contract(entry.app))
+        except Exception:  # noqa: BLE001 - already reported by validation; probe the host's contract
+            app = entry.app
+        commit = guarded(report, "mirror", "unknown", mirror_check, report, app, opts.stale_minutes) or ""
+        guarded(report, "forge_probe", "unknown", forge_checks, report, app, token, opts.timeout, commit)
         if routes is not None:
-            route_checks(report, app, routes, snapshot, snapshot_reason)
+            guarded(report, "routes_available", "unknown", route_checks, report, app, routes, snapshot, snapshot_reason)
         return report
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=PARALLEL) as pool:

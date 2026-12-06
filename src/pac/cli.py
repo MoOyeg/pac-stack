@@ -180,7 +180,7 @@ async def repos(args):
                 else (None, "not queried (--no-router)")
             doc = pac_repos.status(opts, snapshot, why)
     except LookupError as exc:
-        print(exc.args[0], file=sys.stderr)
+        print(pac_repos.redact(exc.args[0]), file=sys.stderr)
         return 2
     print(json.dumps(doc, indent=1) if args.json else pac_repos.render(doc))
     return doc["exit_code"]

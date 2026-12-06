@@ -112,7 +112,10 @@ sudo pac-stack pac repos config --app example-app --effective
     default). Freshness is the time of the last fetch (`FETCH_HEAD`).
   - **forge:** the publisher account can see and push to the repository, the base branch
     exists (and whether the mirror is behind it), and branch protection: protected, the
-    publisher cannot push to it directly, and the required CI status is a required check.
+    publisher cannot push to it directly, and status checks are on (`enable_status_check`)
+    with the required CI status among the required contexts. Only what the forge reports
+    counts: a missing or malformed permission or protection field is `unknown`, never
+    assumed.
   - **ci_observed:** the newest required-status result on the most recently updated pull
     request. This is observed execution, kept apart from configuration. A repository with no
     pull requests yet is `ok` with `execution: none_observed`. A failed build is CI working,
@@ -121,8 +124,12 @@ sudo pac-stack pac repos config --app example-app --effective
     independent reviewer route after it.
 
   The forge credentials are `$PAC_GITEA_PUBLISHER_CREDENTIALS` (`--credentials` to
-  override). Each HTTP request and the router query are bounded by `--timeout` (10 s by
-  default), and up to 8 repositories are probed at once. `--no-router` skips the router.
+  override). A redirect is followed only to the same origin (scheme, host and port); a
+  redirect elsewhere is refused before anything is sent there, so the token never leaves
+  the forge. `--timeout` (10 s by default) is a wall-clock limit on each forge request,
+  reading the response included, and on the router query. A repository makes at most four
+  forge requests in sequence, so it waits at most four times `--timeout` on the forge. Up to 8
+  repositories are probed at once, and `--no-router` skips the router.
 - **config** prints each setting with its source: `default`, `host:<contract file>`, or, with
   `--effective`, `repository:pac.yaml@<commit>`. A run reads `pac.yaml` from its own checkout
   at the item's base commit; `--effective` shows the base branch's tip, which the next run
@@ -155,12 +162,16 @@ unknown `--app`.
 ```
 
 `config` appears only from `repos config`. Check ids are stable within a schema version:
-`contract`, `repository_contract`, `ci_override`, `routes`, `routes.implementer`,
+`contract`, `validation`, `repository_contract`, `ci_override`, `routes`, `routes.implementer`,
 `routes.reviewer`, `routes.scout`, `reviewer_independence`, `ci_config`, `mirror`, `forge`,
-`base_branch`, `branch_protection`, `ci_observed`, `routes_available`. File-level errors are
+`base_branch`, `branch_protection`, `ci_observed`, `routes_available`, and `forge_probe`.
+An unexpected failure while checking one repository is reported on that repository alone:
+`invalid` during validation, `unknown` during a probe. The other repositories are still
+reported. File-level errors are
 `routes_file`, `apps_dir` and `forge_credentials`. The `evidence` keys are informational and
-may grow. All output passes through redaction: a URL's userinfo, `token=` style
-parameters, and anything shaped like a known token are masked.
+may grow. All output passes through redaction, human and JSON alike: repository names,
+mapping keys, values, messages, and the unknown-`--app` error. A URL's userinfo, `token=`
+style parameters, and anything shaped like a known token are masked.
 
 ## Troubleshooting
 

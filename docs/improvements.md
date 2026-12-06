@@ -876,6 +876,14 @@ routes, secret redaction and provenance, and checks that the forge receives only
 | No installs, pushes, tracker edits or protection changes | done (T): forge requests are GET only; the mirror is read with `git --git-dir` |
 | Tests: offline, auth failure, missing/stale mirror, insufficient routes, redaction | done (T) |
 
+Review of `a8e3559`, 2026-12-06: five changes requested, all addressed with tests:
+- cross-origin redirects are refused, so the token is never sent off the forge;
+- a malformed setting is reported on its own repository, which no longer stops the report;
+- branch protection and push access are reported only from fields the forge returned,
+  including `enable_status_check`;
+- repository names, mapping keys and the unknown-app error are redacted;
+- `--timeout` is a wall-clock limit that includes reading the response body.
+
 Open limitations:
 - Not yet run against a live Gitea, Temporal or deployment host. The forge fields read
   (`permissions`, `protected`, `status_check_contexts`, `user_can_push`) are the Gitea API

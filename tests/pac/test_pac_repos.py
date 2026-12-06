@@ -351,3 +351,204 @@ def test_cli_json_and_redacted_config(env, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--routes", str(tmp / "routes.yaml"), "repos", "validate", "--all", "--apps", str(apps)])
     assert exc.value.code == 0 and "a: OK" in capsys.readouterr().out
+
+
+# ---- review fixes (a8e3559) -------------------------------------------------------------------
+class Raw:
+    """A server that answers every request with `handler(self_handler)` and records headers."""
+
+    def __init__(self, handler):
+        self.seen = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.seen.append(dict(self.headers))
+                handler(self)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        self.server.shutdown()
+
+
+def _json(handler, code, body, headers=()):
+    data = json.dumps(body).encode()
+    handler.send_response(code)
+    for k, v in headers:
+        handler.send_header(k, v)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def test_cross_origin_redirect_never_carries_the_token(env):
+    tmp, apps, creds = env
+    mirror, _ = make_mirror(tmp, "a", {})
+    elsewhere = Raw(lambda h: _json(h, 200, {"permissions": {"push": True}}))
+    forge = Raw(lambda h: _json(h, 302, {}, [("Location", elsewhere.url + "/stolen")]))
+    try:
+        (apps / "a.yaml").write_text(contract("a", mirror, api=forge.url + "/api/v1"))
+        doc = repos.status(opts(tmp, apps, credentials=str(creds)), None, "x")
+    finally:
+        forge.close()
+        elsewhere.close()
+    check = by_id(doc, "a")[0]["forge"]
+    assert check["result"] == "degraded" and "another origin" in check["message"]
+    assert elsewhere.seen == []  # the other origin was never contacted, let alone sent the token
+
+
+def test_same_origin_redirect_is_followed(env):
+    tmp, apps, creds = env
+    mirror, _ = make_mirror(tmp, "a", {})
+
+    def answer(h):
+        if h.path.endswith("/repos/team/a"):
+            return _json(h, 301, {}, [("Location", "/api/v1/repos/team/a-renamed")])
+        if h.path.endswith("/repos/team/a-renamed"):
+            return _json(h, 200, {"permissions": {"pull": True, "push": True}})
+        return _json(h, 404, {})
+
+    forge = Raw(answer)
+    try:
+        (apps / "a.yaml").write_text(contract("a", mirror, api=forge.url + "/api/v1"))
+        doc = repos.status(opts(tmp, apps, credentials=str(creds)), None, "x")
+    finally:
+        forge.close()
+    assert by_id(doc, "a")[0]["forge"]["result"] == "ok", by_id(doc, "a")[0]
+
+
+def test_malformed_ci_dashboard_is_one_repository_invalid(env):
+    tmp, apps, _ = env
+    mirror, _ = make_mirror(tmp, "a", {})
+    (apps / "good.yaml").write_text(contract("good", mirror))
+    for name, url in (("bad", "http://[broken"), ("port", "http://ci.example:notaport/")):
+        (apps / f"{name}.yaml").write_text(contract(name, mirror).replace(
+            "ci: {", f"ci: {{dashboard: {json.dumps(url)}, "))
+    for doc in (repos.validate(opts(tmp, apps)), repos.status(opts(tmp, apps), None, "x")):
+        assert by_id(doc, "bad")[0]["ci_config"]["result"] == "invalid"
+        assert by_id(doc, "port")[0]["ci_config"]["result"] == "invalid"
+        assert by_id(doc, "good")[0]["ci_config"]["result"] == "ok"
+        assert doc["exit_code"] == 1
+
+
+def test_unexpected_failure_stays_with_its_repository(env, monkeypatch):
+    tmp, apps, _ = env
+    mirror, _ = make_mirror(tmp, "a", {})
+    (apps / "a.yaml").write_text(contract("a", mirror))
+    (apps / "b.yaml").write_text(contract("b", mirror))
+    real = repos._validate_routes
+
+    def boom(report, app, routes):
+        if app.name == "a":
+            raise RuntimeError("unexpected")
+        return real(report, app, routes)
+
+    monkeypatch.setattr(repos, "_validate_routes", boom)
+    doc = repos.validate(opts(tmp, apps))
+    assert by_id(doc, "a")[0]["routes"]["result"] == "invalid"
+    assert by_id(doc, "b")[1]["result"] == "ok"
+
+
+@pytest.mark.parametrize("change, result, words", [
+    ({"enable_status_check": False}, "warn", "status checks are off"),
+    ({"enable_status_check": None}, "unknown", "required status checks"),
+    ({"status_check_contexts": None}, "unknown", "required status checks"),
+    ({"user_can_push": None}, "unknown", "may push"),
+    ({"protected": None}, "unknown", "protection"),
+])
+def test_protection_reports_only_what_the_forge_said(env, change, result, words):
+    tmp, apps, creds = env
+    mirror, sha = make_mirror(tmp, "a", {})
+    pages = healthy_pages("a", sha)
+    branch = pages["a/branches/main"]
+    for key, value in change.items():
+        if value is None:
+            branch.pop(key)
+        else:
+            branch[key] = value
+    forge = FakeGitea(pages)
+    try:
+        (apps / "a.yaml").write_text(contract("a", mirror, api=forge.api))
+        check = by_id(repos.status(opts(tmp, apps, credentials=str(creds)), None, "x"), "a")[0]["branch_protection"]
+    finally:
+        forge.close()
+    assert check["result"] == result and words in check["message"], check
+
+
+@pytest.mark.parametrize("repo_body", [{"archived": False}, {"permissions": {}}, {"permissions": {"push": "yes"}}])
+def test_push_access_without_evidence_is_unknown(env, repo_body):
+    tmp, apps, creds = env
+    mirror, sha = make_mirror(tmp, "a", {})
+    pages = healthy_pages("a", sha)
+    pages["a"] = repo_body
+    forge = FakeGitea(pages)
+    try:
+        (apps / "a.yaml").write_text(contract("a", mirror, api=forge.api))
+        check = by_id(repos.status(opts(tmp, apps, credentials=str(creds)), None, "x"), "a")[0]["forge"]
+    finally:
+        forge.close()
+    assert check["result"] == "unknown"
+
+
+SYNTHETIC = "ghp_" + "Z" * 36  # shaped like a GitHub token; not a real one
+
+
+def test_names_and_keys_are_redacted(env, capsys):
+    tmp, apps, _ = env
+    mirror, _ = make_mirror(tmp, "a", {})
+    text = contract(SYNTHETIC, mirror) + f"instructions: {{{SYNTHETIC}: [AGENTS.md]}}\n"
+    (apps / "a.yaml").write_text(text)
+    for action in ("validate", "config"):
+        for fmt in ([], ["--json"]):
+            with pytest.raises(SystemExit):
+                cli.main(["--routes", str(tmp / "routes.yaml"), "repos", action, "--all", "--apps", str(apps), *fmt])
+            out = capsys.readouterr()
+            assert SYNTHETIC not in out.out + out.err, (action, fmt)
+            assert "[redacted]" in out.out
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--routes", str(tmp / "routes.yaml"), "repos", "validate", "--app", "sk-ant-" + "Q" * 20,
+                  "--apps", str(apps)])
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and SYNTHETIC not in err and "Q" * 20 not in err
+
+
+def test_timeout_bounds_a_slow_response_body(env):
+    tmp, apps, creds = env
+    mirror, _ = make_mirror(tmp, "a", {})
+    stop = threading.Event()
+
+    def drip(h):
+        h.send_response(200)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", "100000")
+        h.end_headers()
+        while not stop.is_set():  # one byte well inside the socket timeout, forever
+            try:
+                h.wfile.write(b" ")
+                h.wfile.flush()
+            except OSError:
+                return
+            time.sleep(0.2)
+
+    forge = Raw(drip)
+    try:
+        (apps / "a.yaml").write_text(contract("a", mirror, api=forge.url + "/api/v1"))
+        started = time.monotonic()
+        doc = repos.status(opts(tmp, apps, credentials=str(creds), timeout=1.5), None, "x")
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        forge.close()
+    check = by_id(doc, "a")[0]["forge"]
+    assert check["result"] == "unknown" and "within" in check["message"]
+    assert elapsed < 5, elapsed
