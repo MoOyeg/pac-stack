@@ -884,6 +884,12 @@ Review of `a8e3559`, 2026-12-06: five changes requested, all addressed with test
 - repository names, mapping keys and the unknown-app error are redacted;
 - `--timeout` is a wall-clock limit that includes reading the response body.
 
+Review of `edf5529`, 2026-12-06: three changes requested, all addressed with tests:
+- `ci_observed` checks the forge's raw answers; `none_observed` only for an actual empty list;
+- a repository `pac.yaml` that is not valid UTF-8 is that repository's invalid contract;
+- at the forge deadline, the request's connections are shut down at any stage (connect,
+  headers, redirect, body), and its thread is given a second to end.
+
 Open limitations:
 - Not yet run against a live Gitea, Temporal or deployment host. The forge fields read
   (`permissions`, `protected`, `status_check_contexts`, `user_can_push`) are the Gitea API

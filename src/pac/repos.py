@@ -27,6 +27,7 @@ The JSON output's schema is SCHEMA, documented in docs/operations.md.
 from __future__ import annotations
 
 import concurrent.futures
+import http.client
 import json
 import os
 import re
@@ -157,13 +158,17 @@ def select(entries: list[Enrolled], app: str | None) -> list[Enrolled]:
     return chosen
 
 
-def _git(mirror: str, *args: str, timeout: float = 30) -> subprocess.CompletedProcess:
+def _git(mirror: str, *args: str, timeout: float = 30, raw: bool = False) -> subprocess.CompletedProcess:
+    """git on the mirror. Text output is decoded leniently (ref names and sizes are ASCII);
+    `raw` returns bytes, for repository content that must be decoded strictly by the caller."""
     # The mirror is the coordinator's own bare clone: name it, never discover a repository.
     cmd = ["git", "--git-dir", mirror, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
+    text = {} if raw else {"text": True, "errors": "replace"}
     try:
-        return subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, check=False, capture_output=True, timeout=timeout, **text)
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(cmd, 124, "", f"git timed out after {timeout:.0f}s")
+        empty = b"" if raw else ""
+        return subprocess.CompletedProcess(cmd, 124, empty, empty)
 
 
 @dataclass
@@ -189,11 +194,13 @@ def repository_contract(app: App) -> RepoContract:
     size = _git(app.mirror, "cat-file", "-s", f"{commit}:pac.yaml")
     if size.returncode != 0:
         return RepoContract("absent", commit)
-    if int(size.stdout.strip() or 0) > CONTRACT_MAX_BYTES:
+    if not size.stdout.strip().isdigit() or int(size.stdout.strip()) > CONTRACT_MAX_BYTES:
         return RepoContract("invalid", commit, error=f"pac.yaml is larger than {CONTRACT_MAX_BYTES} bytes")
-    blob = _git(app.mirror, "cat-file", "blob", f"{commit}:pac.yaml")
+    blob = _git(app.mirror, "cat-file", "blob", f"{commit}:pac.yaml", raw=True)
+    if blob.returncode != 0:
+        return RepoContract("unavailable", commit, error="pac.yaml could not be read from the mirror")
     try:
-        data = yaml.safe_load(blob.stdout) or {}
+        data = yaml.safe_load(blob.stdout.decode("utf-8")) or {}
         if not isinstance(data, dict):
             raise TypeError("pac.yaml is not a mapping")
         app.merged(data)
@@ -439,6 +446,70 @@ class _SameOriginRedirects(urllib.request.HTTPRedirectHandler):
 
 
 RESPONSE_MAX_BYTES = 4 * 1024 * 1024
+LINGER_SECONDS = 1.0  # after a cancel, how long to wait for the request's thread to end
+
+
+class _Cancel:
+    """The sockets one request has opened, so the deadline can shut them down at any stage:
+    connecting, waiting for headers, following a redirect, or reading the body. A connection
+    that finishes opening after the cancel is shut down as it opens."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.sockets: list = []
+
+    def register(self, sock) -> None:
+        with self.lock:
+            self.sockets.append(sock)
+            if not self.cancelled:
+                return
+        _shutdown(sock)
+        raise ProbeError("unreachable", "cancelled at the deadline")
+
+    def cancel(self) -> None:
+        with self.lock:
+            self.cancelled = True
+            sockets = list(self.sockets)
+        for sock in sockets:
+            _shutdown(sock)
+
+
+def _shutdown(sock) -> None:
+    # Not close(): a reader blocked on the socket's buffered file holds its lock. shutdown()
+    # takes no lock and ends any blocked connect, send or receive.
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _opener(cancel: _Cancel):
+    """urllib with same-origin redirects only, whose every connection registers with `cancel`."""
+
+    class Tracked(http.client.HTTPConnection):
+        def connect(self):
+            if cancel.cancelled:
+                raise ProbeError("unreachable", "cancelled at the deadline")
+            super().connect()
+            cancel.register(self.sock)
+
+    class TrackedTLS(http.client.HTTPSConnection):
+        def connect(self):
+            if cancel.cancelled:
+                raise ProbeError("unreachable", "cancelled at the deadline")
+            super().connect()
+            cancel.register(self.sock)
+
+    class HTTP(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(Tracked, req)
+
+    class HTTPS(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(TrackedTLS, req, context=self._context)
+
+    return urllib.request.build_opener(HTTP, HTTPS, _SameOriginRedirects)
 
 
 class ForgeReader:
@@ -448,16 +519,17 @@ class ForgeReader:
     def __init__(self, app: App, token: str, timeout: float):
         self.base = f"{app.forge_api}/repos/{urllib.parse.quote(app.forge_owner)}/{urllib.parse.quote(app.forge_repo)}"
         self.token, self.timeout = token, timeout
-        self.opener = urllib.request.build_opener(_SameOriginRedirects)
 
     def get(self, path: str):
-        """The request runs on its own daemon thread and is abandoned at the deadline: a socket
-        timeout bounds each read, not a response that keeps trickling in."""
+        """The request runs on its own thread. At the deadline every connection it opened is shut
+        down, whatever stage it is in, and the thread is given LINGER_SECONDS to end before the
+        caller moves on: a socket timeout bounds each read, not a response that keeps trickling in."""
         box: dict = {}
+        cancel = _Cancel()
 
         def fetch():
             try:
-                box["value"] = self._get(path, box)
+                box["value"] = self._get(path, cancel)
             except BaseException as exc:  # noqa: BLE001 - handed to the caller
                 box["error"] = exc
 
@@ -465,25 +537,18 @@ class ForgeReader:
         worker.start()
         worker.join(self.timeout)
         if worker.is_alive():
-            # Not response.close(): it waits for the read lock the stalled thread holds. Shutting
-            # the socket down needs no lock and ends that read; the thread is abandoned either way.
-            sock = box.get("socket")
-            if sock is not None:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+            cancel.cancel()
+            worker.join(LINGER_SECONDS)
             raise ProbeError("unreachable", f"GET {path}: no complete answer within {self.timeout:.0f}s")
         if "error" in box:
             raise box["error"]
         return box["value"]
 
-    def _get(self, path: str, box: dict):
+    def _get(self, path: str, cancel: _Cancel):
         req = urllib.request.Request(self.base + path, method="GET",
                                      headers={"Authorization": "token " + self.token, "Accept": "application/json"})
         try:
-            with self.opener.open(req, timeout=self.timeout) as r:
-                box["socket"] = getattr(getattr(r.fp, "raw", None), "_sock", None)
+            with _opener(cancel).open(req, timeout=self.timeout) as r:
                 return json.loads(r.read(RESPONSE_MAX_BYTES) or b"null")
         except ProbeError:
             raise
@@ -592,7 +657,7 @@ def _ci_observed(report: Report, app: App, forge: ForgeReader) -> None:
         report.add("ci_observed", "ok", "no required CI status configured; nothing to observe")
         return
     try:
-        pulls = forge.get("/pulls?state=all&sort=recentupdate&limit=1") or []
+        pulls = forge.get("/pulls?state=all&sort=recentupdate&limit=1")
         if not isinstance(pulls, list) or not all(isinstance(x, dict) for x in pulls):
             report.add("ci_observed", "unknown", "the forge's pull request list was not in the expected form")
             return
@@ -601,12 +666,16 @@ def _ci_observed(report: Report, app: App, forge: ForgeReader) -> None:
                        execution="none_observed")
             return
         pull = pulls[0]
-        sha = ((pull.get("head") or {}).get("sha")) or ""
-        listed = forge.get(f"/commits/{sha}/statuses?limit=50") or [] if sha else []
-        if not isinstance(listed, list):
+        head = pull.get("head")
+        sha = head.get("sha") if isinstance(head, dict) else None
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            report.add("ci_observed", "unknown", "the forge did not report the pull request's head commit")
+            return
+        listed = forge.get(f"/commits/{sha}/statuses?limit=50")
+        if not isinstance(listed, list) or not all(isinstance(x, dict) for x in listed):
             report.add("ci_observed", "unknown", "the forge's commit status list was not in the expected form")
             return
-        statuses = [s for s in listed if isinstance(s, dict) and s.get("context") == app.ci_status]
+        statuses = [s for s in listed if s.get("context") == app.ci_status]
     except ProbeError as exc:
         _probe_failed(report, "ci_observed", exc, "CI status")
         return
@@ -685,17 +754,21 @@ def config_cmd(opts: Options) -> dict:
     reports = []
     for entry in entries:
         report = Report(entry.name)
-        if entry.app is None:
-            report.add("contract", "invalid", f"the app contract does not load: {entry.error}", file=str(entry.path))
-        else:
-            contract = repository_contract(entry.app) if opts.effective else None
-            if contract is not None and contract.state in ("invalid", "unavailable"):
-                report.add("repository_contract", "invalid" if contract.state == "invalid" else "unknown",
-                           f"the repository's pac.yaml is not applied: {contract.error}")
-            _app, report.config = effective_config(entry, contract)
-            report.add("contract", "ok", "effective configuration" if opts.effective else "host configuration")
+        guarded(report, "config", "invalid", _config_entry, report, entry, opts.effective)
         reports.append(report)
     return _document("config", reports, errors)
+
+
+def _config_entry(report: Report, entry: Enrolled, effective: bool) -> None:
+    if entry.app is None:
+        report.add("contract", "invalid", f"the app contract does not load: {entry.error}", file=str(entry.path))
+        return
+    contract = repository_contract(entry.app) if effective else None
+    if contract is not None and contract.state in ("invalid", "unavailable"):
+        report.add("repository_contract", "invalid" if contract.state == "invalid" else "unknown",
+                   f"the repository's pac.yaml is not applied: {contract.error}")
+    _app, report.config = effective_config(entry, contract)
+    report.add("contract", "ok", "effective configuration" if effective else "host configuration")
 
 
 def status(opts: Options, snapshot: dict | None = None, snapshot_reason: str = "") -> dict:

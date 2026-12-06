@@ -118,7 +118,9 @@ sudo pac-stack pac repos config --app example-app --effective
     assumed.
   - **ci_observed:** the newest required-status result on the most recently updated pull
     request. This is observed execution, kept apart from configuration. A repository with no
-    pull requests yet is `ok` with `execution: none_observed`. A failed build is CI working,
+    pull requests yet is `ok` with `execution: none_observed`. That applies only when the
+    forge returns an empty list. An answer of any other shape is `unknown`, for pull
+    requests and commit statuses alike. A failed build is CI working,
     not a failure of the check.
   - **routes_available:** the router's view: is an implementer route open, and an
     independent reviewer route after it.
@@ -127,13 +129,17 @@ sudo pac-stack pac repos config --app example-app --effective
   override). A redirect is followed only to the same origin (scheme, host and port); a
   redirect elsewhere is refused before anything is sent there, so the token never leaves
   the forge. `--timeout` (10 s by default) is a wall-clock limit on each forge request,
-  reading the response included, and on the router query. A repository makes at most four
+  reading the response included, and on the router query. At the deadline, every connection
+  the request opened is shut down, whatever stage it is in: connecting, waiting for headers,
+  following a redirect, or reading the body. The request's thread then gets up to one more
+  second to end, so a cancelled request does not overlap the next probe. A repository makes at most four
   forge requests in sequence, so it waits at most four times `--timeout` on the forge. Up to 8
   repositories are probed at once, and `--no-router` skips the router.
 - **config** prints each setting with its source: `default`, `host:<contract file>`, or, with
   `--effective`, `repository:pac.yaml@<commit>`. A run reads `pac.yaml` from its own checkout
   at the item's base commit; `--effective` shows the base branch's tip, which the next run
-  starts from.
+  starts from. A repository `pac.yaml` that is not valid UTF-8 or YAML is reported as an
+  `invalid` repository contract, and the other repositories are still shown.
 
 Each check has one result. A repository's result is its worst check's.
 

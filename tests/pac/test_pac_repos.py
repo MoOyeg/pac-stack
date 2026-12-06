@@ -552,3 +552,121 @@ def test_timeout_bounds_a_slow_response_body(env):
     check = by_id(doc, "a")[0]["forge"]
     assert check["result"] == "unknown" and "within" in check["message"]
     assert elapsed < 5, elapsed
+
+
+# ---- review fixes (edf5529) -------------------------------------------------------------------
+@pytest.mark.parametrize("pulls, statuses", [
+    ({}, None), (None, None), (False, None), ([1], None),
+    ([{"number": 7}], None),                                   # no head commit
+    ([{"number": 7, "head": {"sha": "f" * 40}}], {}),
+    ([{"number": 7, "head": {"sha": "f" * 40}}], None),
+    ([{"number": 7, "head": {"sha": "f" * 40}}], False),
+    ([{"number": 7, "head": {"sha": "f" * 40}}], ["x"]),
+])
+def test_malformed_ci_answers_are_unknown(env, pulls, statuses):
+    tmp, apps, creds = env
+    mirror, sha = make_mirror(tmp, "a", {})
+    pages = healthy_pages("a", sha)
+    pages["a/pulls"] = pulls
+    pages[f"a/commits/{'f' * 40}/statuses"] = statuses
+    forge = FakeGitea(pages)
+    try:
+        (apps / "a.yaml").write_text(contract("a", mirror, api=forge.api))
+        check = by_id(repos.status(opts(tmp, apps, credentials=str(creds)), None, "x"), "a")[0]["ci_observed"]
+    finally:
+        forge.close()
+    assert check["result"] == "unknown", check
+    assert check["evidence"].get("execution") != "none_observed"
+
+
+def test_invalid_utf8_repository_contract_is_that_repository_invalid(env, capsys):
+    tmp, apps, _ = env
+    bad, _ = make_mirror(tmp, "bad", {})
+    work = tmp / "bad-work"
+    (work / "pac.yaml").write_bytes(b"version: 1\nreview_rounds: \xff\xfe\n")
+    git("add", "-A", cwd=work)
+    git("commit", "-qm", "bad", cwd=work)
+    git("push", "-q", str(bad), "main", cwd=work)
+    good, _ = make_mirror(tmp, "good", {})
+    (apps / "bad.yaml").write_text(contract("bad", bad))
+    (apps / "good.yaml").write_text(contract("good", good))
+    for doc in (repos.config_cmd(opts(tmp, apps, effective=True)), repos.validate(opts(tmp, apps)),
+                repos.status(opts(tmp, apps), None, "x")):
+        check = by_id(doc, "bad")[0]["repository_contract"]
+        assert check["result"] == "invalid" and "UnicodeDecodeError" in check["message"], check
+        _, good_repo = by_id(doc, "good")
+        assert "invalid" not in [c["result"] for c in good_repo["checks"]], good_repo
+        assert doc["command"] == "status" or good_repo["result"] == "ok"
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--routes", str(tmp / "routes.yaml"), "repos", "config", "--all", "--effective", "--apps", str(apps)])
+    assert exc.value.code == 1 and "good: OK" in capsys.readouterr().out
+
+
+def _stall(closed: threading.Event, partial: bytes):
+    """Send `partial` (a status line without the end of the headers, or nothing), then wait
+    until the client shuts the connection down."""
+
+    def handler(h):
+        if partial:
+            h.wfile.write(partial)
+            h.wfile.flush()
+        h.connection.settimeout(30)
+        try:
+            h.rfile.read(1)
+        except OSError:
+            pass
+        closed.set()
+    return handler
+
+
+@pytest.mark.parametrize("partial", [b"", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"])
+def test_deadline_cancels_a_request_stalled_before_its_headers(partial):
+    closed = threading.Event()
+    server = Raw(_stall(closed, partial))
+    try:
+        app = repos.App("a", "/m", "r", server.url + "/api/v1", "team", "a")
+        started = time.monotonic()
+        with pytest.raises(repos.ProbeError) as exc:
+            repos.ForgeReader(app, TOKEN, 1.0).get("")
+        elapsed = time.monotonic() - started
+        assert exc.value.kind == "unreachable" and elapsed < 1.0 + repos.LINGER_SECONDS + 0.5
+        # The connection is gone by the time get() returns, not left open for the next probe.
+        assert closed.wait(0.5)
+        assert not [t for t in threading.enumerate() if t.name == "pac-repos-forge" and t.is_alive()]
+    finally:
+        server.close()
+
+
+def test_deadline_cancels_a_request_stalled_after_a_redirect():
+    closed = threading.Event()
+    stall = _stall(closed, b"HTTP/1.1 200 OK\r\n")
+
+    def handler(h):
+        if h.path.endswith("/repos/team/a"):
+            return _json(h, 302, {}, [("Location", "/api/v1/repos/team/b"), ("Connection", "close")])
+        return stall(h)
+
+    server = Raw(handler)
+    try:
+        app = repos.App("a", "/m", "r", server.url + "/api/v1", "team", "a")
+        with pytest.raises(repos.ProbeError):
+            repos.ForgeReader(app, TOKEN, 1.0).get("")
+        assert closed.wait(0.5)
+        assert len(server.seen) == 2
+    finally:
+        server.close()
+
+
+def test_a_connection_opened_after_the_cancel_is_shut_down():
+    cancel = repos._Cancel()
+    cancel.cancel()
+
+    class Sock:
+        down = False
+
+        def shutdown(self, how):
+            Sock.down = True
+
+    with pytest.raises(repos.ProbeError):
+        cancel.register(Sock())
+    assert Sock.down
