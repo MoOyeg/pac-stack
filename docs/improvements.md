@@ -289,6 +289,12 @@ one test failed once, at the docs-only commit `decca9e`. Its name was not captur
 summary line was kept. The same suite passed at that commit when rerun, and in later runs.
 The failing test, and so its cause, are **unidentified**. Passing reruns do not resolve it.
 
+A candidate was identified on 2026-12-05:
+`test_pac_route_dispatch.py::test_a_lost_agent_worker_waits_for_the_operator_and_cools_nothing`
+fails intermittently on `main` alone, about one run in three in isolation, with
+`RPCError: Timeout expired` from Temporal's test server. It is a timing flake in the test,
+not a product failure; it is not yet fixed.
+
 Future suite runs keep full logs and JUnit results, so a failure names itself:
 
 ```sh
@@ -851,6 +857,34 @@ Acceptance criteria:
 - Commands perform no installs, pushes, tracker edits, or branch-protection changes.
 - Tests cover offline operation, authentication failure, missing mirrors, stale mirrors,
   insufficient routes, and secret redaction.
+
+### Phase 3 status, 2026-12-05
+
+Implemented on branch `phase3-repos-diagnostics` (from `main`), awaiting review:
+`pac.repos` and `python -m pac.cli repos validate | status | config`. Usage, results, exit
+codes, thresholds, timeouts and the JSON schema (`pac.repos/1`) are in
+[operations.md](operations.md#repository-diagnostics). Tests: `tests/pac/test_pac_repos.py`
+covers offline operation, authentication failure, missing and stale mirrors, insufficient
+routes, secret redaction and provenance, and checks that the forge receives only GET.
+
+| Criterion | State |
+|---|---|
+| One or all repositories; human output; JSON with a schema version | done (T) |
+| Invalid, degraded and unknown kept distinct; exit codes, freshness and timeouts documented | done (T) |
+| One unavailable service does not stop the other repositories' reports | done (T) |
+| No independent reviewer account detected | done (T): per implementer account, as the workflow excludes it |
+| No installs, pushes, tracker edits or protection changes | done (T): forge requests are GET only; the mirror is read with `git --git-dir` |
+| Tests: offline, auth failure, missing/stale mirror, insufficient routes, redaction | done (T) |
+
+Open limitations:
+- Not yet run against a live Gitea, Temporal or deployment host. The forge fields read
+  (`permissions`, `protected`, `status_check_contexts`, `user_can_push`) are the Gitea API
+  v1 names, exercised only against a local fake.
+- Forge access is checked with the publisher's credentials, the only ones the control
+  worker holds. The reader account that `pac-repo-sync` uses is not probed; a failing
+  mirror sync shows up as a stale mirror.
+- The tracker is not probed.
+- `ci_observed` looks at one pull request, the most recently updated.
 
 ## Phase 4 Document ownership and report drift
 

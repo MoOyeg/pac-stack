@@ -10,6 +10,9 @@
   python -m pac.cli intake                                      # one intake pass now
   python -m pac.cli schedule install [--every 5] | remove | status
   python -m pac.cli router health | clear [route] | refresh
+  python -m pac.cli repos validate --all | --app NAME [--json]   # local configuration (pac.repos)
+  python -m pac.cli repos status --all | --app NAME [--json]     # plus bounded, read-only probes
+  python -m pac.cli repos config --app NAME [--effective] [--json]
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import argparse
 import asyncio
 import json
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 
 from temporalio.client import (
@@ -31,9 +35,9 @@ from temporalio.client import (
 )
 from temporalio.common import WorkflowIDConflictPolicy
 
+from pac import repos as pac_repos
 from pac import router as pac_router
-from pac import summary
-from pac import runs
+from pac import runs, summary
 from pac.config import CONTROL_QUEUE, load_apps, load_routes
 from pac.workflows import Intake, WorkItemRun
 
@@ -158,6 +162,30 @@ async def router(args):
         print("cleared", args.route or "all routes")
 
 
+async def repos(args):
+    """Exit code: pac.repos.EXIT. Never writes anything."""
+    opts = pac_repos.Options(apps=args.apps, routes=args.routes, app=None if args.all else args.app,
+                             effective=getattr(args, "effective", False),
+                             stale_minutes=getattr(args, "stale_minutes", pac_repos.STALE_MINUTES),
+                             timeout=getattr(args, "timeout", pac_repos.PROBE_TIMEOUT),
+                             credentials=getattr(args, "credentials", None),
+                             router=not getattr(args, "no_router", False))
+    try:
+        if args.action == "validate":
+            doc = pac_repos.validate(opts)
+        elif args.action == "config":
+            doc = pac_repos.config_cmd(opts)
+        else:
+            snapshot, why = (await pac_repos.router_snapshot(opts.routes, opts.timeout)) if opts.router \
+                else (None, "not queried (--no-router)")
+            doc = pac_repos.status(opts, snapshot, why)
+    except LookupError as exc:
+        print(exc.args[0], file=sys.stderr)
+        return 2
+    print(json.dumps(doc, indent=1) if args.json else pac_repos.render(doc))
+    return doc["exit_code"]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--routes", default=os.environ.get("PAC_ROUTES", "/etc/pac/routes.yaml"))
@@ -192,8 +220,25 @@ def main(argv=None):
     s.add_argument("action", choices=["health", "clear", "refresh"])
     s.add_argument("route", nargs="?")
     s.set_defaults(fn=router)
+    s = sub.add_parser("repos", help="validate and inspect enrolled repositories (read-only)")
+    s.add_argument("action", choices=["validate", "status", "config"])
+    which = s.add_mutually_exclusive_group(required=True)
+    which.add_argument("--all", action="store_true", help="every enrolled repository")
+    which.add_argument("--app", help="one repository (the app contract's `repository`)")
+    s.add_argument("--apps", default=os.environ.get("PAC_APPS", "/etc/pac/apps"))
+    s.add_argument("--json", action="store_true", help=f"stable JSON ({pac_repos.SCHEMA})")
+    s.add_argument("--effective", action="store_true", help="config: apply the repository's pac.yaml from the mirror")
+    s.add_argument("--stale-minutes", type=int, default=pac_repos.STALE_MINUTES,
+                   help="status: a mirror fetched longer ago than this is stale")
+    s.add_argument("--timeout", type=float, default=pac_repos.PROBE_TIMEOUT, help="status: seconds per probe")
+    s.add_argument("--credentials", default=pac_repos.default_credentials(),
+                   help="status: git-credentials file for the forge (default $PAC_GITEA_PUBLISHER_CREDENTIALS)")
+    s.add_argument("--no-router", action="store_true", help="status: skip the route-availability query")
+    s.set_defaults(fn=repos)
     args = parser.parse_args(argv)
-    asyncio.run(args.fn(args))
+    code = asyncio.run(args.fn(args))
+    if isinstance(code, int):
+        sys.exit(code)
 
 
 if __name__ == "__main__":
