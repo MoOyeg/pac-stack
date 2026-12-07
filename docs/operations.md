@@ -129,12 +129,19 @@ sudo pac-stack pac repos config --app example-app --effective
   override). A redirect is followed only to the same origin (scheme, host and port); a
   redirect elsewhere is refused before anything is sent there, so the token never leaves
   the forge. `--timeout` (10 s by default) is a wall-clock limit on each forge request,
-  reading the response included, and on the router query. At the deadline, every connection
-  the request opened is shut down, whatever stage it is in: connecting, waiting for headers,
-  following a redirect, or reading the body. The request's thread then gets up to one more
-  second to end, so a cancelled request does not overlap the next probe. A repository makes at most four
-  forge requests in sequence, so it waits at most four times `--timeout` on the forge. Up to 8
-  repositories are probed at once, and `--no-router` skips the router.
+  covering every stage, and on the router query. At the deadline:
+  - **Name lookup:** the request stops waiting and ends. The lookup itself cannot be
+    interrupted, so it may finish in the background. It holds no socket and sends nothing to
+    the forge. This is the only work that can outlive a request.
+  - **TCP connect and TLS handshake:** these run non-blocking and stop within 0.05 s.
+  - **Waiting for headers, following a redirect, or reading the body:** the request's
+    connections are shut down.
+
+  However a request ends, every connection it opened is closed before its thread ends, so
+  no connection carries over into the next probe. The caller waits at most `--timeout` plus
+  one second per request (the extra second is for that cleanup), so a repository, at four
+  forge requests, waits at most four times that on the forge. Up to 8 repositories are
+  probed at once, and `--no-router` skips the router.
 - **config** prints each setting with its source: `default`, `host:<contract file>`, or, with
   `--effective`, `repository:pac.yaml@<commit>`. A run reads `pac.yaml` from its own checkout
   at the item's base commit; `--effective` shows the base branch's tip, which the next run

@@ -27,11 +27,14 @@ The JSON output's schema is SCHEMA, documented in docs/operations.md.
 from __future__ import annotations
 
 import concurrent.futures
+import errno
 import http.client
 import json
 import os
 import re
+import select as io_select
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -447,17 +450,89 @@ class _SameOriginRedirects(urllib.request.HTTPRedirectHandler):
 
 RESPONSE_MAX_BYTES = 4 * 1024 * 1024
 LINGER_SECONDS = 1.0  # after a cancel, how long to wait for the request's thread to end
+POLL_SECONDS = 0.05  # how often connection setup looks for a cancel
 
 
 class _Cancel:
-    """The sockets one request has opened, so the deadline can shut them down at any stage:
-    connecting, waiting for headers, following a redirect, or reading the body. A connection
-    that finishes opening after the cancel is shut down as it opens."""
+    """One request's deadline and the sockets it has opened, so the deadline can end it at any
+    stage. Connection setup is done here, not by http.client, so that it can be cancelled too:
+    the name lookup is waited for on its own thread (getaddrinfo cannot be interrupted; at the
+    deadline it is abandoned, holding no socket and having sent nothing to the forge); each
+    socket is registered before it connects; the TCP connect and the TLS handshake run
+    non-blocking and look for a cancel every POLL_SECONDS. After that, the headers, a redirect
+    and the body are ended by shutting the registered sockets down."""
 
-    def __init__(self):
+    def __init__(self, timeout: float):
         self.lock = threading.Lock()
         self.cancelled = False
         self.sockets: list = []
+        self.deadline = time.monotonic() + timeout
+
+    def check(self) -> float:
+        """Raise if cancelled or past the deadline; else the seconds left."""
+        left = self.deadline - time.monotonic()
+        if self.cancelled or left <= 0:
+            raise ProbeError("unreachable", "cancelled at the deadline")
+        return left
+
+    def resolve(self, host: str, port: int) -> list:
+        box: dict = {}
+        done = threading.Event()
+
+        def lookup():
+            try:
+                box["infos"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                box["error"] = exc
+            done.set()
+
+        threading.Thread(target=lookup, name="pac-repos-dns", daemon=True).start()
+        while not done.wait(min(POLL_SECONDS, self.check())):
+            pass
+        if "error" in box:
+            raise box["error"]
+        return box["infos"]
+
+    def open_tcp(self, host: str, port: int, timeout: float) -> socket.socket:
+        """A connected TCP socket, registered before it connects. Tries each address in turn."""
+        error: OSError | None = None
+        for family, kind, proto, _name, addr in self.resolve(host, port):
+            sock = socket.socket(family, kind, proto)
+            try:
+                self.register(sock)
+                sock.setblocking(False)
+                code = sock.connect_ex(addr)
+                while code in (errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK):
+                    _, writable, _ = io_select.select([], [sock], [], min(POLL_SECONDS, self.check()))
+                    if writable:
+                        code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if code:
+                    raise OSError(code, os.strerror(code))
+                sock.settimeout(timeout)
+                return sock
+            except OSError as exc:
+                sock.close()
+                error = exc
+            except ProbeError:
+                sock.close()
+                raise
+        raise error or OSError(f"no address for {host}")
+
+    def handshake(self, context, sock: socket.socket, hostname: str, timeout: float):
+        """TLS over a connected socket, non-blocking so a cancel can end it."""
+        tls = context.wrap_socket(sock, server_hostname=hostname, do_handshake_on_connect=False)
+        self.register(tls)
+        tls.setblocking(False)
+        while True:
+            try:
+                tls.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                io_select.select([tls], [], [], min(POLL_SECONDS, self.check()))
+            except ssl.SSLWantWriteError:
+                io_select.select([], [tls], [], min(POLL_SECONDS, self.check()))
+        tls.settimeout(timeout)
+        return tls
 
     def register(self, sock) -> None:
         with self.lock:
@@ -474,6 +549,18 @@ class _Cancel:
         for sock in sockets:
             _shutdown(sock)
 
+    def close_all(self) -> None:
+        """The request is over, however it ended: no connection it opened outlives it."""
+        with self.lock:
+            self.cancelled = True
+            sockets, self.sockets = list(self.sockets), []
+        for sock in sockets:
+            _shutdown(sock)
+            try:
+                sock.close()
+            except OSError:
+                pass
+
 
 def _shutdown(sock) -> None:
     # Not close(): a reader blocked on the socket's buffered file holds its lock. shutdown()
@@ -489,17 +576,18 @@ def _opener(cancel: _Cancel):
 
     class Tracked(http.client.HTTPConnection):
         def connect(self):
-            if cancel.cancelled:
-                raise ProbeError("unreachable", "cancelled at the deadline")
-            super().connect()
-            cancel.register(self.sock)
+            self.sock = cancel.open_tcp(self.host, self.port, self.timeout)
+            if self._tunnel_host:  # a proxy from the environment, as urllib would use
+                self._tunnel()
 
     class TrackedTLS(http.client.HTTPSConnection):
         def connect(self):
-            if cancel.cancelled:
-                raise ProbeError("unreachable", "cancelled at the deadline")
-            super().connect()
-            cancel.register(self.sock)
+            sock = cancel.open_tcp(self.host, self.port, self.timeout)
+            if self._tunnel_host:
+                self.sock = sock
+                self._tunnel()
+            hostname = self._tunnel_host or self.host
+            self.sock = cancel.handshake(self._context, sock, hostname, self.timeout)
 
     class HTTP(urllib.request.HTTPHandler):
         def http_open(self, req):
@@ -525,13 +613,15 @@ class ForgeReader:
         down, whatever stage it is in, and the thread is given LINGER_SECONDS to end before the
         caller moves on: a socket timeout bounds each read, not a response that keeps trickling in."""
         box: dict = {}
-        cancel = _Cancel()
+        cancel = _Cancel(self.timeout)
 
         def fetch():
             try:
                 box["value"] = self._get(path, cancel)
             except BaseException as exc:  # noqa: BLE001 - handed to the caller
                 box["error"] = exc
+            finally:
+                cancel.close_all()
 
         worker = threading.Thread(target=fetch, name="pac-repos-forge", daemon=True)
         worker.start()

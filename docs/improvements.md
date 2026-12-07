@@ -890,6 +890,17 @@ Review of `edf5529`, 2026-12-06: three changes requested, all addressed with tes
 - at the forge deadline, the request's connections are shut down at any stage (connect,
   headers, redirect, body), and its thread is given a second to end.
 
+Review of `501d24e`, 2026-12-07: connection setup was outside cancellation. It is now
+covered:
+- **name lookup:** waited for on its own thread and abandoned at the deadline, holding no
+  socket (documented as the one exception);
+- **TCP connect and TLS handshake:** non-blocking, with each socket registered before it
+  connects;
+- **after any request:** every connection it opened is closed.
+
+Tests cover a stalled name lookup, a stalled TCP connect, a stalled TLS handshake, a
+completed HTTPS request, and the refusal of an untrusted certificate.
+
 Open limitations:
 - Not yet run against a live Gitea, Temporal or deployment host. The forge fields read
   (`permissions`, `protected`, `status_check_contexts`, `user_can_push`) are the Gitea API

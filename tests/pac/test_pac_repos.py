@@ -7,6 +7,7 @@ is a real bare git repository; the forge is a local HTTP server.
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -658,7 +659,7 @@ def test_deadline_cancels_a_request_stalled_after_a_redirect():
 
 
 def test_a_connection_opened_after_the_cancel_is_shut_down():
-    cancel = repos._Cancel()
+    cancel = repos._Cancel(1.0)
     cancel.cancel()
 
     class Sock:
@@ -670,3 +671,141 @@ def test_a_connection_opened_after_the_cancel_is_shut_down():
     with pytest.raises(repos.ProbeError):
         cancel.register(Sock())
     assert Sock.down
+
+
+# ---- review fix (501d24e): connection setup is cancellable too --------------------------------
+def _request_threads():
+    return [t for t in threading.enumerate() if t.name == "pac-repos-forge" and t.is_alive()]
+
+
+def _bounded(fn, timeout):
+    """Run fn (a forge GET that must time out); return the seconds the caller waited."""
+    started = time.monotonic()
+    with pytest.raises(repos.ProbeError) as exc:
+        fn()
+    assert exc.value.kind == "unreachable"
+    return time.monotonic() - started
+
+
+def test_deadline_during_a_slow_name_lookup(monkeypatch):
+    """getaddrinfo cannot be interrupted: the request stops waiting for it at the deadline and
+    ends; the lookup may finish in the background, holding no socket and sending nothing."""
+    release = threading.Event()
+    real = socket.getaddrinfo
+
+    def slow(*a, **kw):
+        release.wait(10)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    app = repos.App("a", "/m", "r", "http://forge.invalid/api/v1", "team", "a")
+    try:
+        waited = _bounded(lambda: repos.ForgeReader(app, TOKEN, 0.1).get(""), 0.1)
+        assert waited < 0.1 + 0.5, waited  # the request thread ends at once; no linger needed
+        assert not _request_threads()
+    finally:
+        release.set()
+
+
+def test_deadline_during_a_tcp_connect():
+    """A listener whose backlog is full: the kernel drops the SYN, so connect() hangs."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(0)
+    port = listener.getsockname()[1]
+    fillers = []
+    for _ in range(8):  # fill the accept queue; later connects stall in SYN_SENT
+        s = socket.socket()
+        s.setblocking(False)
+        s.connect_ex(("127.0.0.1", port))
+        fillers.append(s)
+    time.sleep(0.2)
+    probe = socket.socket()
+    probe.settimeout(0.5)
+    try:
+        probe.connect(("127.0.0.1", port))
+        stalls = False
+    except (TimeoutError, OSError):
+        stalls = True
+    finally:
+        probe.close()
+    try:
+        if not stalls:
+            pytest.skip("this kernel completes connects to a full backlog; cannot stall a TCP connect")
+        app = repos.App("a", "/m", "r", f"http://127.0.0.1:{port}/api/v1", "team", "a")
+        waited = _bounded(lambda: repos.ForgeReader(app, TOKEN, 0.3).get(""), 0.3)
+        assert waited < 0.3 + 0.5, waited
+        assert not _request_threads()
+    finally:
+        for s in fillers:
+            s.close()
+        listener.close()
+
+
+def _silent_tls_server(closed: threading.Event):
+    """Accepts a connection and never answers the ClientHello: the TLS handshake stalls."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+
+    def serve():
+        conn, _ = listener.accept()
+        conn.settimeout(30)
+        try:
+            while conn.recv(4096):
+                pass
+        except OSError:
+            pass
+        closed.set()
+        conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener
+
+
+def test_deadline_during_a_tls_handshake():
+    closed = threading.Event()
+    listener = _silent_tls_server(closed)
+    try:
+        port = listener.getsockname()[1]
+        app = repos.App("a", "/m", "r", f"https://127.0.0.1:{port}/api/v1", "team", "a")
+        waited = _bounded(lambda: repos.ForgeReader(app, TOKEN, 0.3).get(""), 0.3)
+        assert waited < 0.3 + 0.5, waited
+        assert closed.wait(1), "the handshake's connection was left open"
+        assert not _request_threads()
+    finally:
+        listener.close()
+
+
+@pytest.fixture
+def tls_forge(tmp_path, monkeypatch):
+    """A local HTTPS forge with a self-signed certificate that the client is made to trust."""
+    import ssl
+
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
+                    "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", str(key),
+                    "-out", str(cert)], check=True, capture_output=True)
+    trusting = ssl.create_default_context(cafile=str(cert))
+    monkeypatch.setattr(ssl, "_create_default_https_context", lambda *a, **kw: trusting)
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(str(cert), str(key))
+    server = Raw(lambda h: _json(h, 200, {"permissions": {"pull": True, "push": True}}))
+    server.server.socket = server_ctx.wrap_socket(server.server.socket, server_side=True)
+    yield server.url.replace("http://", "https://")
+    server.close()
+
+
+def test_https_request_completes_through_the_cancellable_handshake(tls_forge):
+    app = repos.App("a", "/m", "r", tls_forge + "/api/v1", "team", "a")
+    assert repos.ForgeReader(app, TOKEN, 5).get("") == {"permissions": {"pull": True, "push": True}}
+
+
+def test_https_refuses_an_untrusted_certificate(tls_forge, monkeypatch):
+    import ssl
+
+    monkeypatch.setattr(ssl, "_create_default_https_context", ssl.create_default_context)
+    app = repos.App("a", "/m", "r", tls_forge + "/api/v1", "team", "a")
+    with pytest.raises(repos.ProbeError) as exc:
+        repos.ForgeReader(app, TOKEN, 5).get("")
+    assert "CERTIFICATE_VERIFY_FAILED" in str(exc.value)
